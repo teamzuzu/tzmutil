@@ -1,0 +1,96 @@
+import io
+import plistlib
+import subprocess
+import unittest
+from unittest.mock import call, patch
+
+import tzmutil
+
+
+class ExclusionTests(unittest.TestCase):
+    path = '/Volumes/Test Disk'
+
+    def invoke(self, args, results, mounted=False, uid=501, interactive=True):
+        with patch('os.geteuid', return_value=uid), patch('sys.stdin.isatty', return_value=interactive), \
+                patch('sys.argv', ['tzmutil', 'exclusions', *args, self.path]), \
+                patch('os.path.ismount', return_value=mounted), \
+                patch('tzmutil.command', side_effect=results) as command, \
+                patch('sys.stdout', new_callable=io.StringIO) as out, \
+                patch('sys.stderr', new_callable=io.StringIO) as err:
+            code = tzmutil.main()
+        return code, out.getvalue(), err.getvalue(), command.call_args_list
+
+    def test_changes_and_verification(self):
+        for operation, state in [('add', 'Excluded'), ('remove', 'Included')]:
+            for options, flags in [([], ['-p']), (['--sticky'], []), (['--volume'], ['-v'])]:
+                with self.subTest(operation=operation, options=options):
+                    result = (0, f'[{state}]  {self.path}', '')
+                    code, out, err, calls = self.invoke(
+                        [operation, *options], [(0, '', ''), result], flags == ['-v'])
+                    self.assertEqual(code, 0, err)
+                    self.assertIn(state, out)
+                    runner = ["/usr/bin/sudo", "/usr/bin/tmutil"] if flags else ["tmutil"]
+                    self.assertEqual(calls, [
+                        call(*runner, operation + 'exclusion', *flags, self.path),
+                        call('tmutil', 'isexcluded', self.path)])
+
+    def test_root_skips_sudo(self):
+        _, _, _, calls = self.invoke(['add'], [(1, '', 'denied')], uid=0)
+        self.assertEqual(calls, [call('tmutil', 'addexclusion', '-p', self.path)])
+
+    def test_noninteractive_sudo_does_not_prompt(self):
+        _, _, _, calls = self.invoke(['remove'], [(1, '', 'denied')], interactive=False)
+        self.assertEqual(calls, [call('/usr/bin/sudo', '-n', '/usr/bin/tmutil',
+                                      'removeexclusion', '-p', self.path)])
+
+    def test_check_only(self):
+        code, out, _, calls = self.invoke(['check'], [(0, '[Excluded]  ' + self.path, '')])
+        self.assertEqual(code, 0)
+        self.assertIn('Excluded', out)
+        self.assertEqual(calls, [call('tmutil', 'isexcluded', self.path)])
+
+    def test_permission_failure(self):
+        code, _, err, calls = self.invoke(['add'], [(1, '', 'permission denied')])
+        self.assertEqual(code, 1)
+        self.assertIn('permission denied', err)
+        self.assertEqual(len(calls), 1)
+
+    def test_failed_verification(self):
+        for result in [(1, '', 'offline'), (0, 'unexpected', ''), (0, '[Included] /other', '')]:
+            code, _, err, _ = self.invoke(['remove'], [(0, '', ''), result])
+            self.assertEqual(code, 1)
+            self.assertIn('verification failed', err)
+            self.assertIn(result[2] or result[1], err)
+
+    def test_still_excluded(self):
+        code, out, err, _ = self.invoke(['remove'], [(0, '', ''), (0, '[Excluded] ' + self.path, '')])
+        self.assertEqual(code, 1)
+        self.assertIn('Excluded', out)
+        self.assertIn('inherited', err)
+
+    def test_volume_mode_must_match_target(self):
+        for options, mounted in [([], True), (['--sticky'], True), (['--volume'], False)]:
+            code, _, _, calls = self.invoke(['add', *options], [], mounted)
+            self.assertEqual(code, 1)
+            self.assertFalse(calls)
+
+
+class ExclusionListTests(unittest.TestCase):
+    @patch('tzmutil.subprocess.run')
+    def test_live_preferences(self, run):
+        paths = ['/Users/simonc/Library', '/Users/simonc/Build Cache']
+        run.return_value = subprocess.CompletedProcess([], 0, plistlib.dumps({'SkipPaths': paths}))
+        with patch('sys.stdout', new_callable=io.StringIO) as out:
+            self.assertEqual(tzmutil.show_exclusions(), 0)
+        self.assertIn('Configured path exclusions: 2', out.getvalue())
+        for path in paths:
+            self.assertIn(path, out.getvalue())
+
+    @patch('tzmutil.subprocess.run')
+    def test_unavailable_preferences(self, run):
+        for code, data in [(1, plistlib.dumps({'SkipPaths': []})), (0, b'<plist>'),
+                           (0, plistlib.dumps({})), (0, plistlib.dumps({'SkipPaths': [1]}))]:
+            run.return_value = subprocess.CompletedProcess([], code, data, b'access denied')
+            with patch('sys.stderr', new_callable=io.StringIO) as err:
+                self.assertEqual(tzmutil.show_exclusions(), 1)
+            self.assertIn('access denied' if code else 'Cannot read', err.getvalue())

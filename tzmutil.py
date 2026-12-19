@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Read-only Time Machine reporting and conservative exclusion suggestions."""
+"""Time Machine reporting and exclusion management."""
 import argparse
+import heapq
 import errno
 import json
 import ctypes
@@ -12,13 +13,14 @@ import subprocess
 import sys
 import threading
 import time
-from contextlib import contextmanager
+from collections import deque
+from contextlib import contextmanager, nullcontext
 from itertools import cycle
 from xml.parsers.expat import ExpatError
 from datetime import datetime
 from pathlib import Path
 
-PREFERENCES = Path('/Library/Preferences/com.apple.TimeMachine.plist')
+PREFERENCES = '/Library/Preferences/com.apple.TimeMachine'
 
 
 @contextmanager
@@ -60,9 +62,10 @@ def command(*args):
         'listbackups': 'Listing backups',
         'isexcluded': 'Checking exclusions',
     }
-    label = labels.get(args[1], 'Waiting for Time Machine') if args[0] == 'tmutil' else 'Measuring files'
+    label = labels.get(args[1], 'Waiting for Time Machine') if args[0] in ('tmutil', '/usr/bin/tmutil') else 'Measuring files'
     try:
-        with waiting(label):
+        # Leave the terminal clear for sudo’s password prompt.
+        with nullcontext() if args[0] == "/usr/bin/sudo" else waiting(label):
             p = subprocess.run(args, capture_output=True, text=True, check=False)
         return p.returncode, p.stdout.strip(), p.stderr.strip()
     except OSError as exc:
@@ -78,17 +81,66 @@ def report_command(*args):
     return code
 
 
+def manage_exclusion(operation, path, mode):
+    target = os.path.abspath(path)
+    changing = operation != 'check'
+    if changing:
+        if os.path.ismount(os.path.realpath(target)) != (mode == 'volume'):
+            print('Use --volume only for a mounted volume root. Volume roots require --volume.',
+                  file=sys.stderr)
+            return 1
+        flags = {'fixed': ['-p'], 'sticky': [], 'volume': ['-v']}
+        runner = ['tmutil']
+        if mode != 'sticky' and os.geteuid() != 0:
+            runner = ['/usr/bin/sudo']
+            if not sys.stdin.isatty():
+                runner.append('-n')
+            runner.append('/usr/bin/tmutil')
+        code, out, err = command(*runner, operation + 'exclusion', *flags[mode], target)
+        if code:
+            print(f'Cannot {operation} {mode} exclusion for {target}: '
+                  + (err or out or 'command failed'), file=sys.stderr)
+            if mode != 'sticky':
+                print('Fixed paths and volumes require sudo and Full Disk Access.', file=sys.stderr)
+            return 1
+        if err:
+            print(err, file=sys.stderr)
+
+    code, out, err = command('tmutil', 'isexcluded', target)
+    match = re.fullmatch(r'\[(Excluded|Included)\]\s+(.+)', out)
+    if code or not match or match[2] != target:
+        if changing:
+            print('The change may have taken effect, but verification failed.', file=sys.stderr)
+        print(f'Exclusion status unavailable for {target}: '
+              + (err or out or 'no result'), file=sys.stderr)
+        return 1
+
+    state = match[1]
+    print(f'{state}: {target}')
+    if changing and state != ('Excluded' if operation == 'add' else 'Included'):
+        print('Effective status differs from the requested result. '
+              'Check for other exclusions or inherited rules.', file=sys.stderr)
+        return 1
+    return 0
+
+
 def exclusions():
     try:
-        with PREFERENCES.open('rb') as f:
-            data = plistlib.load(f)
+        result = subprocess.run(['/usr/bin/defaults', 'export', PREFERENCES, '-'],
+                                capture_output=True, check=False)
+        if result.returncode:
+            raise ValueError(result.stderr.decode(errors='replace').strip()
+                             or f'defaults exited with status {result.returncode}')
+        data = plistlib.loads(result.stdout)
+        if not isinstance(data, dict):
+            raise ValueError('unexpected Time Machine preferences format')
         paths = data.get('SkipPaths')
         if not isinstance(paths, list):
             raise ValueError('SkipPaths is not present or is not a list')
         if not all(isinstance(path, str) for path in paths):
             raise ValueError('SkipPaths contains an unexpected value')
         return paths
-    except (OSError, ValueError, plistlib.InvalidFileException) as exc:
+    except (OSError, ValueError, plistlib.InvalidFileException, ExpatError) as exc:
         print(f'Cannot read configured path exclusions: {exc}', file=sys.stderr)
         return None
 
@@ -376,9 +428,137 @@ def human_size(kib):
         value /= 1024
 
 
-def recommendations(home):
-    home = Path(home).expanduser().absolute()
-    if not home.is_dir():
+def included_paths(paths):
+    included = set()
+    missing = set()
+    for start in range(0, len(paths), 64):
+        batch = paths[start:start + 64]
+        code, out, err = command('/usr/bin/tmutil', 'isexcluded', *batch)
+        if code:
+            print('Cannot check exclusions: ' + (err or out or 'command failed'), file=sys.stderr)
+            missing.update(batch)
+            continue
+        remaining = set(batch)
+        for line in out.splitlines():
+            match = re.fullmatch(r'\[(Excluded|Included)\]\s+(.+)', line)
+            if match and match[2] in remaining:
+                remaining.remove(match[2])
+                if match[1] == 'Included':
+                    included.add(match[2])
+        if remaining:
+            print(f'Cannot determine exclusion status for {len(remaining)} items, '
+                  f'including {min(remaining)}', file=sys.stderr)
+            missing.update(remaining)
+    return included, missing
+
+
+def scan_home(home, top, candidates):
+    files, directories, known = [], [], {}
+    errors = unchecked = 0
+    # Skip configured paths before even querying individual entries. If the
+    # preferences are unavailable, tmutil still checks every directory.
+    fixed = set(exclusions() or ())
+    if any(str(parent) in fixed for parent in (Path(home), *Path(home).parents)):
+        return [], [], {}, 0
+
+    def record(heap, size, path):
+        if len(heap) < top:
+            heapq.heappush(heap, (size, path))
+        elif size > heap[0][0]:
+            heapq.heapreplace(heap, (size, path))
+        if path in candidates:
+            known[path] = size
+
+    def failed(exc):
+        nonlocal errors
+        errors += 1
+        if errors <= 5:
+            print(f'Cannot measure: {exc}', file=sys.stderr)
+
+    pending = deque([home])
+    totals = {}
+    incomplete = set()
+    file_batch = []
+
+    def flush_files():
+        nonlocal unchecked
+        included, missing = included_paths([path for _, path in file_batch])
+        unchecked += len(missing)
+        for size, path in file_batch:
+            if path in included:
+                record(files, size, path)
+        file_batch.clear()
+
+    with waiting('Scanning home directory'):
+        # Batch siblings across different parents. Only open confirmed directories.
+        while pending:
+            batch = [pending.popleft() for _ in range(min(64, len(pending)))]
+            allowed, missing = included_paths(batch)
+            unchecked += len(missing)
+            if missing:
+                # An unknown subtree makes its parent's total unreliable.
+                incomplete.update(os.path.dirname(p) for p in missing)
+            for folder in batch:
+                if folder not in allowed:
+                    continue
+                totals[folder] = 0
+                try:
+                    with os.scandir(folder) as entries:
+                        for entry in entries:
+                            if entry.path in fixed:
+                                continue
+                            try:
+                                if entry.is_dir(follow_symlinks=False):
+                                    pending.append(entry.path)
+                                elif entry.is_file(follow_symlinks=False):
+                                    size = entry.stat(follow_symlinks=False).st_blocks * 512
+                                    totals[folder] += size
+                                    if len(files) < top or size > files[0][0] or entry.path in candidates:
+                                        file_batch.append((size, entry.path))
+                                        if len(file_batch) == 64:
+                                            flush_files()
+                            except OSError as exc:
+                                failed(exc)
+                                incomplete.add(folder)
+                except OSError as exc:
+                    failed(exc)
+                    incomplete.add(folder)
+        flush_files()
+
+    # Parents were inserted first, so roll complete totals up in reverse order.
+    for folder in reversed(list(totals)):
+        if folder == home:
+            continue
+        parent = os.path.dirname(folder)
+        if folder in incomplete:
+            incomplete.add(parent)
+        else:
+            totals[parent] += totals[folder]
+            record(directories, totals[folder], folder)
+    if unchecked:
+        print(f'Incomplete rankings: status unavailable for {unchecked} items.', file=sys.stderr)
+    if errors:
+        print(f'Incomplete scan ({errors} errors). Overall rankings unavailable. '
+              'Showing accessible items only, omitting incomplete directories.', file=sys.stderr)
+    return sorted(files, reverse=True), sorted(directories, reverse=True), known, errors + unchecked
+
+
+def recommendations(home, top=10):
+    home = os.path.abspath(os.path.expanduser(home))
+    if os.geteuid() != 0:
+        # Resolve the caller's home before sudo changes HOME. Keep authentication
+        # on the terminal and isolate Python from user site packages and PYTHONPATH.
+        args = ['/usr/bin/sudo']
+        if not sys.stdin.isatty():
+            args.append('-n')
+        args.extend(['/usr/bin/python3', '-I', '-S', os.path.abspath(__file__),
+                     'recommend', '--home', home, '--top', str(top)])
+        try:
+            return subprocess.run(args, check=False).returncode
+        except OSError as exc:
+            print(f'Cannot start administrator scan: {exc}', file=sys.stderr)
+            return 1
+    if not os.path.isdir(home):
         print(f'Home directory is not accessible: {home}', file=sys.stderr)
         return 1
     candidates = [
@@ -390,36 +570,26 @@ def recommendations(home):
         ('Library/Logs', 'Application logs; keep if needed for diagnostics'),
         ('.Trash', 'Files in Trash; check before excluding'),
     ]
-    found = [(home / relative, reason) for relative, reason in candidates if (home / relative).exists()]
-    print(f'Checking {len(found)} known locations in {home}. No exclusions will be changed.')
-    if not found:
-        return 0
-    code, out, err = command('tmutil', 'isexcluded', *(str(path) for path, _ in found))
-    if code:
-        print('Cannot check exclusions: ' + (err or out or 'command failed'), file=sys.stderr)
-        return 1
-    states = {}
-    for line in out.splitlines():
-        match = re.match(r'^\[(Excluded|Included)\]\s+(.*)$', line)
-        if match:
-            states[match.group(2)] = match.group(1)
-    unknown = False
-    for path, reason in found:
-        state = states.get(str(path))
-        if state == 'Excluded':
-            continue
-        if state != 'Included':
-            print(f'  Could not determine exclusion status: {path}', file=sys.stderr)
-            unknown = True
-            continue
-        du_code, du_out, _ = command('du', '-sk', str(path))
-        match = re.match(r'^(\d+)\s', du_out)
-        amount = human_size(int(match.group(1))) if match and not du_code else 'size unavailable'
-        print(f'  {path} ({amount})\n    {reason}')
-    if not any(states.get(str(path)) == 'Included' for path, _ in found) and not unknown:
-        print('No suggestions: all existing candidate locations are already excluded.')
-    print('Sizes are filesystem estimates, not predicted backup savings. Review before excluding.')
-    return int(unknown)
+    reasons = {os.path.join(home, name): reason for name, reason in candidates}
+    print(f'Scanning {home}. No exclusions will be changed.', flush=True)
+    files, directories, known, errors = scan_home(home, top, reasons)
+    print('Only included items are shown. Directory sizes omit skipped folders.')
+    print('Sizes can overlap. Review large items before excluding them.')
+    for label, items in [('DIRECTORIES', directories), ('FILES', files)]:
+        heading('LARGEST ' + label + (' (PARTIAL SCAN)' if errors else ''))
+        if not items:
+            print('  No results available.' if errors else '  None found.')
+        for size, path in items:
+            print(f'  {human_size(size / 1024):>11}  {os.path.relpath(path, home)}')
+
+    heading('KNOWN EXCLUSION CANDIDATES')
+    for path in sorted(known, key=known.get, reverse=True):
+        print(f'  {human_size(known[path] / 1024):>11}  {os.path.relpath(path, home)}')
+        print(f'    {reasons[path]}')
+    if not known:
+        print('  No confirmed included candidates among measured locations.')
+    print('Disk usage does not predict backup savings.')
+    return int(bool(errors))
 
 
 def main():
@@ -427,11 +597,23 @@ def main():
     sub = parser.add_subparsers(dest='action', required=True)
     sub.add_parser('status', help='show destinations and quotas, job status, then last completed backup')
     sub.add_parser('backups', help='list completed backups')
-    p = sub.add_parser('exclusions', help='list configured path exclusions')
+    p = sub.add_parser('exclusions', help='list, check or change exclusions')
     p.add_argument('--scan-home', metavar='PATH', help='also scan PATH recursively for sticky exclusion metadata')
+    operations = p.add_subparsers(dest='operation')
+    for operation in ('check', 'add', 'remove'):
+        action = operations.add_parser(operation, help=f'{operation} an exclusion')
+        action.add_argument('path', metavar='PATH', type=str)
+        action.set_defaults(mode='fixed')
+        if operation != 'check':
+            modes = action.add_mutually_exclusive_group()
+            modes.add_argument('--sticky', dest='mode', action='store_const', const='sticky',
+                               help='follow the item instead of its fixed path')
+            modes.add_argument('--volume', dest='mode', action='store_const', const='volume',
+                               help='apply to a mounted volume root')
     p = sub.add_parser('size', help='estimate latest backup size and show backup filesystem usage')
     p.add_argument('path', nargs='?', help='mounted backup path (default: latest backup)')
-    p = sub.add_parser('recommend', help='suggest exclusions from known home directories')
+    p = sub.add_parser('recommend', help='rank included files and directories using sudo')
+    p.add_argument('--top', type=int, default=10, help='items per ranking (default: 10)')
     p.add_argument('--home', default=str(Path.home()), help='home directory to inspect')
     args = parser.parse_args()
     if args.action == 'status':
@@ -440,10 +622,18 @@ def main():
         heading('COMPLETED BACKUPS')
         return show_backups()
     if args.action == 'exclusions':
+        if args.operation:
+            if args.scan_home is not None:
+                parser.error('--scan-home is only available when listing exclusions')
+            if not args.path:
+                parser.error('PATH cannot be empty')
+            return manage_exclusion(args.operation, args.path, args.mode)
         return show_exclusions(args.scan_home)
     if args.action == 'size':
         return size(args.path)
-    return recommendations(args.home)
+    if args.top < 1:
+        parser.error('--top must be positive')
+    return recommendations(args.home, args.top)
 
 
 if __name__ == '__main__':
