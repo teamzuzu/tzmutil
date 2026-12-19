@@ -58,7 +58,7 @@ class RecommendationTests(unittest.TestCase):
             code, out, err = self.report()
         self.assertEqual(code, 1)
         self.assertIn('blocked', err)
-        self.assertIn('PARTIAL SCAN', out)
+        self.assertIn('partial scan', out)
         self.assertNotIn('Build Files', out)
         self.assertIn('.cache/small', out)
 

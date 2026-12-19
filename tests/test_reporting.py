@@ -1,5 +1,6 @@
 import contextlib
 import io
+import re
 import plistlib
 import threading
 import unittest
@@ -49,6 +50,26 @@ class ReportingTests(unittest.TestCase):
             outputs.append(out.getvalue())
         self.assertEqual(*outputs)
 
+    def test_terminal_palette_preserves_plain_output(self):
+        def render(env):
+            with patch.dict('os.environ', env, clear=True), patch('sys.argv', ['tzmutil', '-h']), \
+                    contextlib.redirect_stdout(io.StringIO()) as out, patch.object(out, 'isatty', return_value=True), \
+                    patch('tzmutil.command', return_value=(0, '{}', '')), \
+                    patch('tzmutil.subprocess.run', return_value=SimpleNamespace(stdout='{"Running":0}')):
+                with self.assertRaises(SystemExit):
+                    tzmutil.main()
+                tzmutil.show_time_machine()
+                tzmutil.backup_row('aabbcc112233', '2026-12-19-214227', 'TimeMachine')
+                return out.getvalue()
+
+        colored = render({'TERM': 'xterm'})
+        for color, text in [(34, 'commands:'), (34, 'time machine'), (90, 'Idle'), (36, 'aabbcc112233'),
+                            (32, '2026-12-19 21:42:27'), (35, 'TimeMachine')]:
+            self.assertIn(f'\033[{color}m{text}\033[0m', colored)
+        plain = re.sub(r'\033\[[0-9]+m', '', colored)
+        self.assertEqual(render({'TERM': 'xterm', 'NO_COLOR': '1'}), plain)
+        self.assertEqual(render({'TERM': 'dumb'}), plain)
+
     def test_backup_now(self):
         for result in [(0, '', ''), (1, '', 'destination unavailable')]:
             with patch('sys.argv', ['tzmutil', 'backup-now']), patch('tzmutil.monitor', return_value=0) as monitor, \
@@ -75,39 +96,41 @@ class ReportingTests(unittest.TestCase):
             self.assertEqual(tzmutil.main(), 0)
         self.assertEqual([args for args, _ in query.call_args_list], [('tmutil', 'status')] * 3)
         self.assertEqual([args[0] for args, _ in sleep.call_args_list], [4.75, 5, 5])
-        self.assertEqual(out.getvalue().count('TIME MACHINE'), 3)
-        self.assertEqual(out.getvalue().count('Updated:'), 3)
-        self.assertNotIn('Press k', out.getvalue())
-        for label in ('Unavailable: offline', 'Job: Running', 'Phase: Copying', 'Progress: 33.4%', 'Job: Idle'):
+        self.assertEqual(out.getvalue().count('time machine'), 3)
+        self.assertNotIn('updated:', out.getvalue())
+        self.assertEqual(len(re.findall(r'(?m)^time machine - \d{4}-\d\d-\d\d \d\d:\d\d:\d\d ', out.getvalue())), 3)
+        self.assertNotIn('kill backup job', out.getvalue())
+        for label in ('Unavailable: offline', 'job: Running', 'phase: Copying', 'progress: 33.4%', 'job: Idle'):
             self.assertIn(label, out.getvalue())
         self.assertNotIn('\033', out.getvalue())
 
     @patch('tzmutil.read_job', return_value=None)
     @patch('tzmutil.preferences', return_value={'AutoBackup': 1, 'AutoBackupInterval': 86400})
     def test_status_lists_backups_without_latest(self, prefs, job):
-        history = '/Volumes/Backup Disk/2026-12-16-120000.backup\n/Volumes/Backup Disk/2026-12-17-182106.backup'
+        history = '2026-12-16-120000\n2026-12-17-182106'
         data = plistlib.dumps({'Destinations': [
-            dict(Name='TimeMachine', Kind='Network', URL='smb://user@nas/TimeMachine', QuotaGB=302),
-            dict(Name='Backup Disk', Kind='Local', MountPoint='/Volumes/Backup Disk'),
+            dict(Name='TimeMachine', Kind='Network', ID='nas', MountPoint='/Volumes/NAS', URL='smb://user@nas/TimeMachine', QuotaGB=302),
+            dict(Name='Backup Disk', Kind='Local', ID='local', MountPoint='/Volumes/Backup Disk'),
         ]}).decode()
         with patch.object(tzmutil.subprocess, 'run', return_value=SimpleNamespace(stdout='{"Running": 0}')), patch.object(tzmutil, 'exclusions') as exclusions, \
-                patch.object(tzmutil, 'command', side_effect=[(0, data, ''), (0, '{}', ''), (0, history, '')]) as command, \
+                patch.object(tzmutil, 'command', side_effect=[(0, data, ''), (0, '{}', ''), (0, history, ''), (0, '', '')]) as command, \
                 contextlib.redirect_stdout(io.StringIO()) as out:
             self.assertEqual(tzmutil.status(), 0)
         exclusions.assert_not_called()
         self.assertEqual([args for args, kwargs in command.call_args_list],
                          [('tmutil', 'destinationinfo', '-X'), ('tmutil', 'status'),
-                          ('tmutil', 'listbackups')])
-        self.assertLess(out.getvalue().index('Quota: Not reported'), out.getvalue().index('Job: Idle'))
+                          ('tmutil', 'listbackups', '-t', '-d', '/Volumes/NAS'),
+                          ('tmutil', 'listbackups', '-t', '-d', '/Volumes/Backup Disk')])
+        self.assertLess(out.getvalue().index('quota: Not reported'), out.getvalue().index('job: Idle'))
         self.assertNotIn('Last completed backup', out.getvalue())
-        self.assertIn('Schedule: Daily\n  Scheduler: macOS', out.getvalue())
+        self.assertIn('schedule: Daily\n  scheduler: macOS', out.getvalue())
         self.assertNotIn('EXCLUSIONS', out.getvalue())
-        for label in ('smb://nas/TimeMachine', 'Quota: 302 GB', 'Backup Disk', 'Quota: Not reported'):
+        for label in ('smb://nas/TimeMachine', 'quota: 302 GB', 'Backup Disk', 'quota: Not reported'):
             self.assertIn(label, out.getvalue())
         self.assertNotIn('/Volumes/', out.getvalue())
-        self.assertIn('COMPLETED BACKUPS', out.getvalue())
+        self.assertIn('completed backups', out.getvalue())
         self.assertIn('2 completed backup(s)', out.getvalue())
-        self.assertLess(out.getvalue().index('Job: Idle'), out.getvalue().index('2026-12-16 12:00:00'))
+        self.assertLess(out.getvalue().index('job: Idle'), out.getvalue().index('2026-12-16 12:00:00'))
 
     def test_status_reports_history_failure(self):
         with patch('tzmutil.show_schedule', return_value=0), patch.object(tzmutil, 'show_destinations', return_value=0), \
@@ -120,22 +143,22 @@ class ReportingTests(unittest.TestCase):
     def test_destination_errors(self):
         invalid = plistlib.dumps({'Destinations': [dict(Name='Disk', Kind='Local', QuotaGB='unknown')]}).decode()
         for result, diagnostic in [((1, '', 'offline'), 'offline'), ((0, '<plist>', ''), 'interpret'),
-                                   ((0, invalid, ''), 'Quota: Unavailable')]:
+                                   ((0, invalid, ''), 'quota: Unavailable')]:
             with patch.object(tzmutil, 'command', return_value=result), contextlib.redirect_stdout(io.StringIO()) as out:
-                self.assertEqual(tzmutil.show_destinations(), 1)
+                self.assertEqual(tzmutil.show_destinations(tzmutil.read_destinations()), 1)
                 self.assertIn(diagnostic, out.getvalue())
 
     def test_backup_listing_formats_dates_and_hides_mount_paths(self):
-        path = '/Volumes/.timemachine/id/2026-12-17-182106.backup'
+        path = '2026-12-17-182106'
         with patch.object(tzmutil, 'command', return_value=(0, path, '')), contextlib.redirect_stdout(io.StringIO()) as out:
-            self.assertEqual(tzmutil.show_backups(), 0)
+            self.assertEqual(tzmutil.show_backups([dict(Name='Disk', ID='abc', MountPoint='/Volumes/Backup Disk')]), 0)
             listing = out.getvalue()
         self.assertIn('2026-12-17 18:21:06', listing)
         self.assertNotIn('/Volumes/', listing)
 
     def test_backup_list_failure_is_not_empty_success(self):
         with patch.object(tzmutil, 'command', return_value=(1, '', 'destination offline')), contextlib.redirect_stdout(io.StringIO()) as out:
-            self.assertEqual(tzmutil.show_backups(), 1)
+            self.assertEqual(tzmutil.show_backups([dict(Name='Disk', ID='abc', MountPoint='/Volumes/Backup Disk')]), 1)
             self.assertIn('destination offline', out.getvalue())
             self.assertNotIn('No completed backups', out.getvalue())
 
@@ -156,13 +179,32 @@ class MonitorKeyTests(unittest.TestCase):
                     patch('tzmutil.monitor_key', side_effect=['k', 'x']), \
                     patch('tzmutil.command', return_value=response) as command:
                 self.assertEqual(tzmutil.monitor(), 0)
-            self.assertIn('Press k', out.getvalue())
-            self.assertIn('x to exit', out.getvalue())
+            self.assertIn('\n\nx exit b start a backup k kill backup job\n', out.getvalue())
             self.assertIn(message, out.getvalue())
             if active:
                 command.assert_called_once_with('tmutil', 'stopbackup')
             else:
                 command.assert_not_called()
+
+    @patch.dict('os.environ', TERM='dumb')
+    def test_start_and_spacing(self):
+        for response, message in [((0, '', ''), 'Backup requested.'), ((1, '', 'offline'), 'Cannot start backup: offline')]:
+            idle = SimpleNamespace(stdout='{"Running":0}')
+            running = SimpleNamespace(stdout='{"Running":1}')
+            status = (0, '{}', '')
+            with patch('sys.stdin.isatty', return_value=True), \
+                    patch('sys.stdout', new_callable=io.StringIO) as out, \
+                    patch.object(out, 'isatty', return_value=True), \
+                    patch('tzmutil.subprocess.run', side_effect=[idle, running, running]), \
+                    patch('tzmutil.monitor_key', side_effect=['b', None, 'x']), \
+                    patch('tzmutil.command', side_effect=[status, response, status, status]) as command:
+                self.assertEqual(tzmutil.monitor(), 0)
+            self.assertEqual(command.call_args_list[1][0], ('tmutil', 'startbackup'))
+            controls = '\n\nx exit b start a backup k kill backup job\n'
+            self.assertEqual(len(re.findall(r'time machine - [^\n]+\n\n  job:', out.getvalue())), 3)
+            self.assertIn('job: Idle' + controls, out.getvalue())
+            self.assertIn(message + controls, out.getvalue())
+            self.assertIn('remaining: Unavailable' + controls, out.getvalue())
 
     def test_exit_keeps_backup_running(self):
         with patch('sys.stdin.isatty', return_value=True), patch('sys.stdout.isatty', return_value=True), \

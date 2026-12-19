@@ -15,13 +15,13 @@ class ScheduleTests(unittest.TestCase):
         self.file = Path(temp.name) / 'daily.plist'
         self.prefs = {'AutoBackup': 1, 'AutoBackupInterval': 86400}
         self.loaded = False
-        self.fail = None
+        self.fail_action = None
         self.actions = []
 
         def apply(tool, action, *args):
             self.actions.append(action)
-            if action == self.fail:
-                self.fail = None
+            if action == self.fail_action:
+                self.fail_action = None
                 raise OSError('denied')
             if tool == '/bin/launchctl':
                 if action == 'bootstrap':
@@ -59,7 +59,7 @@ class ScheduleTests(unittest.TestCase):
         self.assertEqual(self.run_cli('23:59')[0], 0)
         self.assertIn('Daily at 23:59', self.run_cli()[1])
         self.assertEqual(tzmutil.read_job()[1], (True, 86400))
-        self.assertEqual(self.run_cli('disable'), (0, '  Schedule: Daily\n  Scheduler: macOS\n'))
+        self.assertEqual(self.run_cli('disable'), (0, '  schedule: Daily\n  scheduler: macOS\n'))
         self.assertFalse(self.loaded)
         self.assertFalse(self.file.exists())
         self.assertEqual(self.actions[-2:], ['enable', 'bootout'])
@@ -82,7 +82,7 @@ class ScheduleTests(unittest.TestCase):
 
     def test_install_failure_keeps_native(self):
         for action in ('bootstrap', 'disable'):
-            self.fail = action
+            self.fail_action = action
             self.assertEqual(self.run_cli('02:00')[0], 1)
             self.assertFalse(self.loaded)
             self.assertFalse(self.file.exists())
@@ -91,7 +91,7 @@ class ScheduleTests(unittest.TestCase):
     def test_failed_update_or_restore_keeps_old_job(self):
         self.assertEqual(self.run_cli('03:45')[0], 0)
         for action, value in [('bootstrap', '05:15'), ('enable', 'disable')]:
-            self.fail = action
+            self.fail_action = action
             self.assertEqual(self.run_cli(value)[0], 1)
             self.assertTrue(self.loaded)
             self.assertIn('03:45', self.run_cli()[1])

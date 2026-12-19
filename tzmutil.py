@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Time Machine reporting and exclusion management."""
 import argparse
+import hashlib
 import heapq
 import errno
 import json
@@ -19,6 +20,7 @@ import threading
 import time
 from collections import deque
 from contextlib import contextmanager, nullcontext
+from datetime import datetime
 from itertools import cycle
 from xml.parsers.expat import ExpatError
 from pathlib import Path
@@ -66,7 +68,7 @@ def command(*args):
         'listbackups': 'Listing backups',
         'isexcluded': 'Checking exclusions',
     }
-    label = labels.get(args[1], 'Waiting for Time Machine')
+    label = labels.get(args[1], 'Waiting for Time Machine') if len(args) > 1 else 'Reading mounted volumes'
     try:
         # Leave the terminal clear for sudo’s password prompt.
         with nullcontext() if args[0] == "/usr/bin/sudo" else waiting(label):
@@ -120,7 +122,7 @@ def manage_exclusion(operation, path, mode):
         return 1
 
     state = match[1]
-    print(f'{state}: {target}')
+    print(styled(state.lower() + ':', GREEN if state == 'Included' else GREY), styled(target, CYAN))
     if changing and state != ('Excluded' if operation == 'add' else 'Included'):
         print('Effective status differs from the requested result. '
               'Check for other exclusions or inherited rules.', file=sys.stderr)
@@ -158,9 +160,9 @@ def show_exclusions(scan_home=None):
     paths = exclusions()
     if paths is None:
         return 1
-    heading(f'Configured path exclusions: {len(paths)}')
+    print(styled('configured path exclusions:', BLUE), styled(str(len(paths)), PURPLE))
     for path in paths:
-        print(f'  {styled(path, "1;32")}')
+        print(f'  {styled(path, GREEN)}')
     if scan_home:
         return scan_sticky(scan_home)
     return 0
@@ -191,25 +193,37 @@ def scan_sticky(home):
             if actual < 0:
                 raise OSError(ctypes.get_errno(), os.strerror(ctypes.get_errno()))
             if b'com.apple.backupd' in buf.raw[:actual]:
-                print(f'  {path}')
+                print('  ' + styled(path, CYAN))
                 count += 1
         except OSError as exc:
             if exc.errno not in missing:
                 errors.append((path, str(exc)))
-    print(f'\nScanning for sticky exclusion metadata under {root} (without following symlinks):')
+    print()
+    heading('sticky exclusions')
+    field('scan root', root)
     check(root)
     def onerror(exc):
         errors.append((exc.filename or str(root), str(exc)))
     for directory, dirs, files in os.walk(root, followlinks=False, onerror=onerror):
         for name in dirs + files:
             check(os.path.join(directory, name))
-    print(f'Sticky items found: {count}; scan errors: {len(errors)}')
+    field('sticky items found', count, GREEN)
+    field('scan errors', len(errors), WARNING if errors else GREY)
     for path, error in errors[:20]:
         print(f'  Cannot inspect {path}: {error}', file=sys.stderr)
     if len(errors) > 20:
         print(f'  ... {len(errors) - 20} more errors', file=sys.stderr)
     print('This is a scoped metadata scan, not a complete list of inherited, system, or volume exclusions.')
     return int(bool(errors))
+
+
+BLUE = '34'
+CYAN = '36'
+GREEN = '32'
+PURPLE = '35'
+GREY = '90'
+WARNING = '33'
+RED = '31'
 
 
 def styled(text, color):
@@ -219,7 +233,15 @@ def styled(text, color):
 
 
 def heading(text):
-    print(styled(text, '1;36'))
+    print(styled(text.lower(), BLUE))
+
+
+def field(label, value, color=CYAN):
+    print(f'  {label.lower()}: ' + styled(str(value), color))
+
+
+def backup_row(key, stamp, name):
+    print(f'  {styled(key, CYAN)}  {styled(backup_label(stamp), GREEN)}  {styled(name, PURPLE)}')
 
 
 def backup_label(path):
@@ -230,19 +252,162 @@ def backup_label(path):
     return name or path
 
 
-def show_backups():
-    code, out, err = command('tmutil', 'listbackups')
-    if code:
-        print('  ' + styled('Unavailable', '1;33') + ': ' + (err or out or 'command failed'))
+def backup_dates(mount=None, attempt_mount=False):
+    args = ['tmutil', 'listbackups', '-t']
+    if mount:
+        args.extend(['-d', mount])
+    if attempt_mount:
+        args.append('-m')
+    code, out, err = command(*args)
+    if code or err:
+        raise ValueError(err or out or 'tmutil listbackups failed')
+    dates = []
+    for line in out.splitlines():
+        match = re.fullmatch(r'(\d{4}-\d{2}-\d{2})[-T](\d{6})', line.strip())
+        if not match:
+            raise ValueError(f'Unrecognized backup timestamp: {line!r}')
+        stamp = '-'.join(match.groups())
+        datetime.strptime(stamp, '%Y-%m-%d-%H%M%S')
+        dates.append(stamp)
+    if len(set(dates)) != len(dates):
+        raise ValueError('Duplicate backup timestamps on this destination')
+    return dates
+
+
+def backup_inventory(destinations, attempt_mount=False):
+    rows = {}
+    errors = []
+    for dest in destinations:
+        try:
+            if not isinstance(dest, dict) or not all(
+                    isinstance(dest.get(k), str) and dest[k].strip() for k in ('Name', 'ID')):
+                raise ValueError('Missing destination name or ID')
+            mount = dest.get('MountPoint')
+            if mount and (not isinstance(mount, str) or not os.path.isabs(mount)):
+                raise ValueError('Invalid destination mount point')
+            if not mount and len(destinations) > 1:
+                raise ValueError(f"{dest['Name']} is not mounted")
+            dates = backup_dates(mount, attempt_mount and not mount)
+            for stamp in dates:
+                identity = dest['ID'].lower() + '/' + stamp
+                key = hashlib.sha256(identity.encode()).hexdigest()[:12]
+                if key in rows:
+                    raise ValueError('Ambiguous backup ID')
+                rows[key] = (dest, stamp)
+        except ValueError as exc:
+            errors.append(str(exc))
+    return rows, errors
+
+
+def show_backups(destinations):
+    if destinations is None:
+        print('  ' + styled('Unavailable', WARNING) + ': cannot identify backup destinations.')
         return 1
-    backups = [line for line in out.splitlines() if line.strip()]
-    if not backups:
-        print('  No completed backups found.')
+    rows, errors = backup_inventory(destinations)
+    if rows:
+        if not errors:
+            print('  ' + styled(str(len(rows)), PURPLE) + ' completed backup(s)')
+        heading('  ID            BACKUP DATE          DESTINATION')
+        for key, (dest, stamp) in rows.items():
+            backup_row(key, stamp, dest['Name'])
+    elif not errors:
+        print('  ' + styled('No completed backups found.', GREY))
+    for error in errors:
+        print('  ' + styled('Unavailable', WARNING) + ': ' + error)
+    return int(bool(errors))
+
+
+def snapshot_volume(stamp, paths, mounts):
+    """Map a listed Time Machine snapshot to its writable APFS backing volume."""
+    devices = []
+    volumes = {}
+    snapshot = f'com.apple.TimeMachine.{stamp}.backup@'
+    for line in mounts.splitlines():
+        match = re.fullmatch(r'(\S+) on (/.+) \(apfs, (.+)\)', line)
+        if not match:
+            continue
+        source, mount, flags = match.groups()
+        readonly = 'read-only' in flags.split(', ')
+        if source.startswith(snapshot) and readonly:
+            device = source[len(snapshot):]
+            if any(path == mount or path.startswith(mount + '/') for path in paths):
+                devices.append(device)
+        elif not readonly and re.fullmatch(r'/dev/disk[0-9]+s[0-9]+', source):
+            volumes.setdefault(source, []).append(mount)
+    if len(devices) != 1 or len(volumes.get(devices[0], [])) != 1:
+        raise ValueError('Cannot uniquely match the selected snapshot to a mounted APFS backup volume.')
+    return volumes[devices[0]][0]
+
+
+def network_backup_volume(stamp):
+    code, out, err = command('tmutil', 'listbackups', '-m')
+    if code or err:
+        raise ValueError(err or out or 'Cannot list mounted backups')
+    paths = [path.rstrip('/') for path in out.splitlines()]
+    if not paths or not all(os.path.isabs(path) for path in paths):
+        raise ValueError('Cannot verify mounted backup paths from tmutil')
+    code, mounts, err = command('/sbin/mount')
+    if code or err:
+        raise ValueError(err or 'Cannot read the system mount table')
+    return snapshot_volume(stamp, paths, mounts)
+
+
+def delete_backup(key):
+    if key is None:
+        heading('COMPLETED BACKUPS')
+        return show_backups(read_destinations())
+    if not re.fullmatch('[0-9a-f]{12}', key):
+        print('Use a full backup ID from status or delete.', file=sys.stderr)
+        return 2
+    try:
+        destinations = read_destinations()
+        if not destinations:
+            raise ValueError('No destination available')
+        rows, errors = backup_inventory(destinations, attempt_mount=True)
+        if errors:
+            raise ValueError(' / '.join(errors))
+        if key not in rows:
+            raise ValueError('Backup ID not found. Run delete to refresh the list.')
+        dest, stamp = rows[key]
+        backup_row(key, stamp, dest['Name'])
+        try:
+            answer = input(styled('Permanently delete this backup?', RED) + ' [y/N] ')
+        except (EOFError, KeyboardInterrupt):
+            print('\nCancelled.', file=sys.stderr)
+            return 1
+        if answer.strip().lower() not in ('y', 'yes'):
+            print('Cancelled.')
+            return 0
+
+        # Re-resolve the destination after the prompt and never use an unscoped delete.
+        current = read_destinations() or []
+        matches = [d for d in current
+                   if isinstance(d, dict) and d.get('ID') == dest['ID']]
+        if len(matches) != 1:
+            raise ValueError('Cannot verify the original backup destination.')
+        mount = matches[0].get('MountPoint')
+        if not mount and len(current) == 1 and matches[0].get('Kind') == 'Network':
+            mount = network_backup_volume(stamp)
+        if not isinstance(mount, str) or not os.path.isabs(mount) or not os.path.ismount(mount):
+            raise ValueError('Cannot verify the mounted destination. Mount the backup disk and retry.')
+        if stamp not in backup_dates(mount):
+            raise ValueError('Selected backup is no longer present on this destination')
+        args = ['/usr/bin/tmutil', 'delete', '-d', mount, '-t', stamp]
+        if os.geteuid() != 0:
+            args = ['/usr/bin/sudo'] + ([] if sys.stdin.isatty() else ['-n']) + args
+        code, out, err = command(*args)
+        if code:
+            raise ValueError(err or out or 'tmutil delete failed')
+        try:
+            if stamp in backup_dates(mount):
+                raise ValueError('backup still listed')
+        except ValueError as exc:
+            raise ValueError(f'Deletion could not be verified: {exc}') from exc
+        print(f"Deleted {backup_label(stamp)} from {dest['Name']}.")
         return 0
-    print(f'  {len(backups)} completed backup(s)')
-    for path in backups:
-        print(f'  {styled(backup_label(path), "1;32")}')
-    return 0
+    except ValueError as exc:
+        print(f'Backup deletion: {exc}', file=sys.stderr)
+        return 1
 
 
 def counter(value):
@@ -303,25 +468,24 @@ class MonitorProgress:
             target = counter(total)
             return current if target is None else f'{current} / {formatter(target)}'
 
-        print()
         def metric(label, value, color):
             if value.startswith(('Unavailable', 'Waiting')):
-                color = '33'
-            print(f'  {label + ":":<11}' + styled(value, color))
+                color = WARNING
+            field(label, value, color)
 
-        metric('Data', counts(copied, progress.get('totalBytes'), lambda n: human_size(n / 1024)), '1;36')
-        metric('Files', counts(files, progress.get('totalFiles'), lambda n: f'{n:,}'), '1;36')
-        metric('Speed', speed, '1;32')
-        metric('Average', average, '1;32')
-        metric('Remaining', remaining_time(progress.get('TimeRemaining')), '1;35')
         print()
+        metric('Data', counts(copied, progress.get('totalBytes'), lambda n: human_size(n / 1024)), CYAN)
+        metric('Files', counts(files, progress.get('totalFiles'), lambda n: f'{n:,}'), CYAN)
+        metric('Speed', speed, GREEN)
+        metric('Average', average, GREEN)
+        metric('Remaining', remaining_time(progress.get('TimeRemaining')), PURPLE)
 
 
 def show_job(metrics=None):
     """Display the job and return whether it is running, or None if unavailable."""
     code, out, err = command('tmutil', 'status')
     if code:
-        print('  ' + styled('Unavailable', '1;33') + ': ' + (err or out or 'command failed'))
+        print('  ' + styled('Unavailable', WARNING) + ': ' + (err or out or 'command failed'))
         return None
     # tmutil returns an OpenStep property list, preceded by a descriptive line.
     start = out.find('{')
@@ -335,16 +499,16 @@ def show_job(metrics=None):
         if running not in ('0', '1', 'false', 'true'):
             raise ValueError('unrecognized running state')
     except (OSError, subprocess.CalledProcessError, ValueError, KeyError, TypeError) as exc:
-        print('  ' + styled('Unavailable', '1;33') + f': could not interpret tmutil status ({exc})')
+        print('  ' + styled('Unavailable', WARNING) + f': could not interpret tmutil status ({exc})')
         if out:
             print('  Raw status:\n' + '\n'.join('    ' + line for line in out.splitlines()))
         return None
     active = running in ('1', 'true')
-    print('  Job: ' + styled('Running' if active else 'Idle', '1;32' if active else '1;34'))
+    field('job', 'Running' if active else 'Idle', GREEN if active else GREY)
     if active:
         if data.get('BackupPhase'):
             phase = str(data['BackupPhase'])
-            print('  Phase: ' + (styled(phase, '1;36') if metrics else phase))
+            field('phase', phase)
         progress = data.get('Progress')
         if not isinstance(progress, dict):
             progress = {}
@@ -355,18 +519,18 @@ def show_job(metrics=None):
                 continue
             if not isinstance(value, bool) and 0 <= percent <= 100:
                 value = f'{percent:.1f}%'
-                print('  Progress: ' + (styled(value, '1;32') if metrics else value))
+                field('progress', value, GREEN)
                 break
         if metrics is not None:
             metrics.display(data, progress)
     return active
 
 
-def show_destinations():
+def read_destinations():
     code, out, err = command('tmutil', 'destinationinfo', '-X')
     if code:
         print('  Unavailable: ' + (err or out or 'tmutil destinationinfo failed'))
-        return 1
+        return None
     try:
         data = plistlib.loads(out.encode())
         destinations = data['Destinations']
@@ -374,8 +538,15 @@ def show_destinations():
             raise ValueError('expected a destination list')
     except (ValueError, KeyError, TypeError, plistlib.InvalidFileException, ExpatError) as exc:
         print(f'  Unavailable: could not interpret tmutil destinationinfo ({exc})')
-        return 1
+        return None
 
+    return destinations
+
+
+def show_destinations(destinations):
+    if destinations is None:
+        return 1
+    code = 0
     if not destinations:
         print('  No destinations configured.')
     for index, dest in enumerate(destinations):
@@ -386,29 +557,34 @@ def show_destinations():
             print('  Unavailable: invalid destination name or kind')
             code = 1
             continue
-        print(f"  Name: {dest['Name']}")
-        print(f"  Kind: {dest['Kind']}")
+        field('name', dest['Name'], GREEN)
+        field('kind', dest['Kind'], PURPLE)
         if dest['Kind'] == 'Network' and 'URL' in dest and not isinstance(dest['URL'], str):
-            print('  URL: Unavailable (invalid network URL)')
+            print('  url: Unavailable (invalid network URL)')
             code = 1
         elif dest['Kind'] == 'Network' and dest.get('URL'):
             url = re.sub(r'^(\w+://)[^/]*@', r'\1', dest['URL'])
-            print(f'  URL: {url}')
+            field('url', url)
         if dest.get('ID'):
-            print(f"  ID: {dest['ID']}")
+            field('id', dest['ID'])
         quota = dest.get('QuotaGB')
         if 'QuotaGB' not in dest:
-            print('  Quota: Not reported')
+            field('quota', 'Not reported', GREY)
         elif type(quota) is int and quota > 0:
-            print(f'  Quota: {quota} GB')
+            field('quota', f'{quota} GB', GREEN)
         else:
-            print(f'  Quota: Unavailable (unexpected QuotaGB value {quota!r})')
+            print(f'  quota: Unavailable (unexpected QuotaGB value {quota!r})')
             code = 1
     return code
 
 
 def show_time_machine(metrics=None):
-    heading('TIME MACHINE')
+    if metrics is None:
+        heading('time machine')
+    else:
+        stamp = time.strftime('%Y-%m-%d %H:%M:%S %Z')
+        print(styled('time machine', BLUE) + ' - ' + styled(stamp, PURPLE))
+        print()
     return show_job(metrics)
 
 
@@ -426,8 +602,8 @@ def monitor_key(seconds):
             key = os.read(fd, 1).lower()
             if not key or key == b'x':
                 return 'x'
-            if key == b'k':
-                return 'k'
+            if key in (b'b', b'k'):
+                return key.decode('ascii')
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, original)
 
@@ -446,13 +622,13 @@ def monitor():
             active = show_time_machine(metrics)
             if not active:
                 metrics.reset()
-            print('  Updated: ' + styled(time.strftime('%Y-%m-%d %H:%M:%S %Z'), '36'))
             if notice:
-                print('  ' + styled(notice, '1;33'))
+                print('  ' + styled(notice, WARNING))
                 notice = ''
             if keyboard:
-                print('  Press ' + styled('k', '1;31') + ' to stop the running backup, '
-                      + styled('x', '1;36') + ' to exit the monitor.')
+                print()
+                print(styled('x', CYAN) + ' exit ' + styled('b', GREEN) + ' start a backup '
+                      + styled('k', RED) + ' kill backup job')
             sys.stdout.flush()
             delay = max(0, 5 - (time.monotonic() - started))
             if not keyboard:
@@ -461,7 +637,14 @@ def monitor():
             key = monitor_key(delay)
             if key == 'x':
                 return 0
-            if key == 'k':
+            if key == 'b':
+                if active:
+                    notice = 'A backup is already running.'
+                    continue
+                code, out, err = command('tmutil', 'startbackup')
+                notice = ('Cannot start backup: ' + (err or out or 'command failed')
+                          if code else 'Backup requested.')
+            elif key == 'k':
                 if active is not True:
                     notice = 'No confirmed running backup to stop.'
                     continue
@@ -549,8 +732,8 @@ def show_schedule():
         if job:
             if not job_loaded():
                 raise ValueError(f'daily job at {job[0]} is not loaded')
-            print(f'  Schedule: Daily at {job[0]} (local time)')
-            print('  Scheduler: tzmutil')
+            field('schedule', f'Daily at {job[0]} (local time)', PURPLE)
+            field('scheduler', 'tzmutil', GREEN)
             if enabled:
                 print('  Warning: macOS automatic backups are also enabled.')
                 return 1
@@ -562,12 +745,12 @@ def show_schedule():
                 label = 'Automatic (frequency unavailable)'
             else:
                 label = frequency.get(interval, f'Every {interval} seconds')
-            print(f'  Schedule: {label}')
-            print('  Scheduler: macOS')
+            field('schedule', label, PURPLE if enabled else GREY)
+            field('scheduler', 'macOS')
             return int(enabled and interval is None)
         return 0
     except SCHEDULE_ERRORS as exc:
-        print(f'  Schedule: Unavailable ({exc})')
+        print(f'  schedule: Unavailable ({exc})')
         return 1
 
 
@@ -657,13 +840,14 @@ def schedule(value):
 
 def status():
     heading('DESTINATIONS')
-    code = show_destinations()
+    destinations = read_destinations()
+    code = show_destinations(destinations)
     print()
     code |= int(show_time_machine() is None)
     code |= show_schedule()
     print()
     heading('COMPLETED BACKUPS')
-    code |= show_backups()
+    code |= show_backups(destinations)
     return int(bool(code))
 
 
@@ -818,25 +1002,39 @@ def recommendations(home, top=10):
         ('.Trash', 'Files in Trash; check before excluding'),
     ]
     reasons = {os.path.join(home, name): reason for name, reason in candidates}
-    print(f'Scanning {home}. No exclusions will be changed.', flush=True)
+    print('Scanning ' + styled(home, PURPLE) + '. No exclusions will be changed.', flush=True)
     files, directories, known, errors = scan_home(home, top, reasons)
     print('Only included items are shown. Directory sizes omit skipped folders.')
     print('Sizes can overlap. Review large items before excluding them.')
+    def ranked_item(path, size):
+        amount = styled(human_size(size / 1024).rjust(11), GREEN)
+        print('  ' + amount + '  ' + styled(os.path.relpath(path, home), CYAN))
+
     for label, items in [('DIRECTORIES', directories), ('FILES', files)]:
         heading('LARGEST ' + label + (' (PARTIAL SCAN)' if errors else ''))
         if not items:
             print('  No results available.' if errors else '  None found.')
         for size, path in items:
-            print(f'  {human_size(size / 1024):>11}  {os.path.relpath(path, home)}')
+            ranked_item(path, size)
 
     heading('KNOWN EXCLUSION CANDIDATES')
     for path in sorted(known, key=known.get, reverse=True):
-        print(f'  {human_size(known[path] / 1024):>11}  {os.path.relpath(path, home)}')
-        print(f'    {reasons[path]}')
+        ranked_item(path, known[path])
+        print('    ' + styled(reasons[path], GREY))
     if not known:
         print('  No confirmed included candidates among measured locations.')
     print('Disk usage does not predict backup savings.')
     return int(bool(errors))
+
+
+class CommandParser(argparse.ArgumentParser):
+    def format_help(self):
+        # Apply colour after argparse has calculated wrapping and indentation.
+        text = super().format_help()
+        text = re.sub(r'(?m)^(usage:|[^ \n][^:\n]*:$)', lambda m: styled(m[0].lower(), BLUE), text)
+        text = re.sub(r'(?m)^(  )([a-z][a-z-]*)(?=  |$)', lambda m: m[1] + styled(m[2], GREEN), text)
+        text = re.sub(r'(?<!\S)(--?[a-z][a-z-]*)', lambda m: styled(m[0], CYAN), text)
+        return re.sub(r'\b(COMMAND|PATH|ID|TOP|HOME|HH:MM)\b', lambda m: styled(m[0], PURPLE), text)
 
 
 class CommandHelp(argparse.HelpFormatter):
@@ -847,9 +1045,11 @@ class CommandHelp(argparse.HelpFormatter):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=CommandHelp)
+    parser = CommandParser(description=__doc__, formatter_class=CommandHelp)
     sub = parser.add_subparsers(dest='action', required=True, title='commands', metavar='COMMAND')
     sub.add_parser('status', help='show destinations and backup info')
+    p = sub.add_parser('delete', help='list backup IDs or delete one completed backup')
+    p.add_argument('id', nargs='?', metavar='ID', type=str.lower, help='backup ID from status or delete')
     sub.add_parser('backup-now', help='request a backup and monitor progress')
     p = sub.add_parser('schedule', help='show, set or remove the daily backup time')
     p.add_argument('value', nargs='?', metavar='HH:MM|disable', help='local time or disable to restore macOS scheduling')
@@ -873,6 +1073,8 @@ def main():
     args = parser.parse_args(sys.argv[1:] or ['-h'])
     if args.action == 'status':
         return status()
+    if args.action == 'delete':
+        return delete_backup(args.id)
     if args.action == 'backup-now':
         code = report_command('tmutil', 'startbackup')
         if code:

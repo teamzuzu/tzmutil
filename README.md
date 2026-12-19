@@ -1,15 +1,17 @@
 # Time Machine reporting wrapper
 
-A Python 3 wrapper for macOS `tmutil`. Exclusion and schedule changes modify Time Machine settings. The monitor can also stop a running backup.
+A Python 3 wrapper for macOS `tmutil`. Exclusion and schedule changes modify Time Machine settings. The monitor can also start or stop a backup.
 
 ```sh
 ./tzmutil.py                        # show help, same as -h
 ./tzmutil.py status                 # destinations, quotas, job status, schedule and backup history
+./tzmutil.py delete                 # list completed backups and their IDs
+./tzmutil.py delete ID              # confirm deletion of one backup by ID
 ./tzmutil.py backup-now             # request a backup and monitor progress
 ./tzmutil.py schedule               # show the current schedule
 ./tzmutil.py schedule 02:00         # request a daily backup at 02:00 local time
 ./tzmutil.py schedule disable       # remove the custom time and restore native scheduling
-./tzmutil.py monitor                # refresh job status every 5 seconds (k stops backup, x exits)
+./tzmutil.py monitor                # refresh job status every 5 seconds (x exits, b starts, k stops)
 ./tzmutil.py exclusions             # configured path exclusions
 ./tzmutil.py exclusions --scan-home "$HOME" # also scan for sticky exclusions
 ./tzmutil.py recommend              # largest 10 included directories and files (sudo)
@@ -18,6 +20,12 @@ A Python 3 wrapper for macOS `tmutil`. Exclusion and schedule changes modify Tim
 ```
 
 `backup-now` requests a manual backup without changing the schedule. Time Machine skips starting a second backup if one is already running. A successful request opens the monitor automatically. Press `x` to exit and leave the backup running.
+
+### Deleting a completed backup
+
+Run `./tzmutil.py delete` or `./tzmutil.py status` to find the 12-character backup ID. The ID comes from the destination ID and timestamp, so it stays the same when the list changes. Copy it into `./tzmutil.py delete ID`. Check the displayed destination and date before answering `y`. Press Enter to cancel.
+
+Deletion is permanent. The command rechecks the mounted destination and timestamp, requests administrator access through `sudo`, and verifies the selected backup disappears from the list. It cannot delete local snapshots or in-progress backups. For a single network destination with no reported mount point, the command matches the selected mounted snapshot to its writable APFS volume. It stops if the match is missing or ambiguous. If several destinations are configured, mount them before deleting. A failed verification means the outcome is uncertain. Refresh the list before trying again.
 
 ### Scheduling backups
 
@@ -51,11 +59,11 @@ Changes affect future backups. The default rule stays at the specified path. A s
 
 Speed measures the change in reported bytes over the last two samples. Average measures the same change since the first continuous sample in this phase. Both measure backup progress rather than network traffic. Rates start after two readings and reset on a phase or destination change, a missing or decreasing byte count, or an idle or failed status update.
 
-The monitor refreshes immediately and every five seconds, even when idle or after a failed query. Each update includes the local date, time and time zone. In a terminal, press `k` without Enter to request cancellation of the running backup via `tmutil stopbackup`. The monitor keeps refreshing. Press `x` or Ctrl+C to exit the monitor without stopping the backup. Redirected output appends each update without terminal control codes.
+The monitor refreshes immediately and every five seconds, even when idle or after a failed query. Each update includes the local date, time and time zone. In a terminal, press `b` to start a backup or `k` to request cancellation of the running backup via `tmutil stopbackup`. The monitor keeps refreshing. Press `x` or Ctrl+C to exit the monitor without stopping the backup. Redirected output appends each update without terminal control codes.
 
 In an interactive terminal, slow Time Machine queries and home directory scans show a spinner with the current operation and elapsed seconds. It disappears when the operation finishes and stays off when output is redirected.
 
-The monitor, status report and exclusion list use color on terminals. Set `NO_COLOR` to disable color; redirected output is always plain text. Backup listings show timestamps when recognizable and omit the local mount paths returned by `tmutil`. When a timestamp cannot be recognized, the backup name is shown instead.
+Terminal output uses lowercase blue headings, green highlights, cyan identifiers and paths, purple accents and dark grey for inactive values such as `Idle`. Set `NO_COLOR` to disable color; redirected output is always plain text. Backup listings show dates and destination names. Unrecognized timestamps make the listing unavailable.
 
 ### Finding large items
 

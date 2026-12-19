@@ -35,7 +35,7 @@ class MonitorProgressTests(unittest.TestCase):
         with patch('tzmutil.command', return_value=(0, '{}', '')), \
                 patch('tzmutil.subprocess.run', return_value=result), redirect_stdout(io.StringIO()) as out:
             self.assertTrue(tzmutil.show_job(tzmutil.MonitorProgress()))
-        for label in ('Progress: 25.0%', '1.0 GiB / 4.0 GiB', '1,234 / 4,567', '00:51:28', 'Speed:', 'Average:'):
+        for label in ('progress: 25.0%', '1.0 GiB / 4.0 GiB', '1,234 / 4,567', '00:51:28', 'speed:', 'average:'):
             self.assertIn(label, out.getvalue())
 
     def test_unavailable_data(self):

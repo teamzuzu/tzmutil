@@ -28,7 +28,7 @@ class ExclusionTests(unittest.TestCase):
                     code, out, err, calls = self.invoke(
                         [operation, *options], [(0, '', ''), result], flags == ['-v'])
                     self.assertEqual(code, 0, err)
-                    self.assertIn(state, out)
+                    self.assertIn(state.lower(), out)
                     runner = ["/usr/bin/sudo", "/usr/bin/tmutil"] if flags else ["tmutil"]
                     self.assertEqual(calls, [
                         call(*runner, operation + 'exclusion', *flags, self.path),
@@ -46,7 +46,7 @@ class ExclusionTests(unittest.TestCase):
     def test_check_only(self):
         code, out, _, calls = self.invoke(['check'], [(0, '[Excluded]  ' + self.path, '')])
         self.assertEqual(code, 0)
-        self.assertIn('Excluded', out)
+        self.assertIn('excluded', out)
         self.assertEqual(calls, [call('tmutil', 'isexcluded', self.path)])
 
     def test_permission_failure(self):
@@ -65,7 +65,7 @@ class ExclusionTests(unittest.TestCase):
     def test_still_excluded(self):
         code, out, err, _ = self.invoke(['remove'], [(0, '', ''), (0, '[Excluded] ' + self.path, '')])
         self.assertEqual(code, 1)
-        self.assertIn('Excluded', out)
+        self.assertIn('excluded', out)
         self.assertIn('inherited', err)
 
     def test_volume_mode_must_match_target(self):
@@ -82,7 +82,7 @@ class ExclusionListTests(unittest.TestCase):
         run.return_value = subprocess.CompletedProcess([], 0, plistlib.dumps({'SkipPaths': paths}))
         with patch('sys.stdout', new_callable=io.StringIO) as out:
             self.assertEqual(tzmutil.show_exclusions(), 0)
-        self.assertEqual(out.getvalue().splitlines(), ['Configured path exclusions: 2', *['  ' + p for p in paths]])
+        self.assertEqual(out.getvalue().splitlines(), ['configured path exclusions: 2', *['  ' + p for p in paths]])
         for path in paths:
             self.assertIn(path, out.getvalue())
 
@@ -92,8 +92,8 @@ class ExclusionListTests(unittest.TestCase):
                 patch.object(out, 'isatty', return_value=True), \
                 patch.dict('os.environ', {'TERM': 'xterm'}, clear=True):
             tzmutil.show_exclusions()
-            self.assertIn('\033[1;36mConfigured path exclusions: 1\033[0m', out.getvalue())
-            self.assertIn('\033[1;32m/Build Cache\033[0m', out.getvalue())
+            self.assertIn('\033[34mconfigured path exclusions:\033[0m \033[35m1\033[0m', out.getvalue())
+            self.assertIn('\033[32m/Build Cache\033[0m', out.getvalue())
             with patch.dict('os.environ', NO_COLOR='1'):
                 out.seek(0)
                 out.truncate()
