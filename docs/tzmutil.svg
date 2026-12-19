@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-labelledby="title">
+  <title id="title">tzmutil — terminal prompt inside a backup clock</title>
+  <defs>
+    <linearGradient id="face" x2="1" y2="1">
+      <stop stop-color="#182e52"/>
+      <stop offset="1" stop-color="#0a1026"/>
+    </linearGradient>
+    <linearGradient id="ring" x1="0" y1="1" x2="1" y2="0">
+      <stop stop-color="#ad92ff"/>
+      <stop offset=".55" stop-color="#48cfff"/>
+      <stop offset="1" stop-color="#51efba"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="124" height="124" rx="30" fill="url(#face)"/>
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M23 49a44 44 0 1 1 0 31" stroke="url(#ring)" stroke-width="8"/>
+    <path d="M19 30l3 20 19-6" stroke="#48cfff" stroke-width="8"/>
+    <path d="M64 33v5m0 52v5m26-31h5" stroke="#98accc" stroke-width="4"/>
+    <path d="M44 52l14 12-14 12" stroke="#f5faff" stroke-width="7"/>
+    <path d="M67 76h15" stroke="#51efba" stroke-width="7"/>
+  </g>
+</svg>
