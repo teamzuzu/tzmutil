@@ -3,12 +3,11 @@
 A Python 3 wrapper for macOS `tmutil`. Only `exclusions add` and `exclusions remove` change Time Machine settings.
 
 ```sh
-./tzmutil.py status                 # destinations and quotas, job status, then last completed backup
-./tzmutil.py backups                # completed backups
+./tzmutil.py                        # show help, same as -h
+./tzmutil.py status                 # destinations, quotas, job status and backup history
+./tzmutil.py monitor                # refresh job status every 5 seconds (k stops backup, x exits)
 ./tzmutil.py exclusions             # configured path exclusions
 ./tzmutil.py exclusions --scan-home "$HOME" # also scan for sticky exclusions
-./tzmutil.py size                   # estimate latest backup size and show filesystem usage
-./tzmutil.py size /path/to/backup   # estimate a specified backup and show filesystem usage
 ./tzmutil.py recommend              # largest 10 included directories and files (sudo)
 ./tzmutil.py recommend --top 25     # show 25 of each
 ./tzmutil.py recommend --home /Users/otheruser
@@ -32,17 +31,13 @@ Changes affect future backups. The default rule stays at the specified path. A s
 
 ### Reporting
 
-`status` uses `tmutil latestbackup -t` for this Mac’s last completed backup. This can require Full Disk Access and administrator privileges. If unavailable, the command still shows destination details and exits nonzero.
+`status` shows each configured destination and its Time Machine quota in GB when reported. The quota is a limit, not remaining space. Network URLs omit login details. The report ends with the completed backup list.
 
-`status` shows each configured destination and its Time Machine quota in GB when reported. The quota is a limit, not remaining space. Network URLs omit login details. Use `backups` for backup history.
+`monitor` shows just the TIME MACHINE section of `status`, including phase and progress when available. It refreshes immediately and every five seconds, even when idle or after a failed query. Each update includes the local date, time and time zone. In a terminal, press `k` without Enter to request cancellation of the running backup via `tmutil stopbackup`. The monitor keeps refreshing. Press `x` or Ctrl+C to exit the monitor without stopping the backup. Redirected output appends each update without terminal control codes.
 
-In an interactive terminal, slow Time Machine queries and size measurements show a spinner with the current operation and elapsed seconds. It disappears when the operation finishes and stays off when output is redirected.
+In an interactive terminal, slow Time Machine queries and home directory scans show a spinner with the current operation and elapsed seconds. It disappears when the operation finishes and stays off when output is redirected.
 
-Status and backup listings use color on terminals. Set `NO_COLOR` to disable color; redirected output is always plain text. Backup listings show timestamps when recognizable and omit the local mount paths returned by `tmutil`. When a timestamp cannot be recognized, the backup name is shown instead.
-
-`size` estimates the latest backup's file size with `du`, shows usage of the filesystem containing it, and counts completed backups. The file-size estimate can count shared data also present in other backups, so do not add estimates together. Filesystem usage includes shared backup data and may include other data; it is not an exact total for this Mac's backups. The latest backup may need to be mounted, and measuring it may take time. `size` requests administrator authentication through `sudo` before scanning protected files. You may also need to grant Full Disk Access to your terminal; macOS may still restrict access. If files cannot be read, the result is marked incomplete and the command exits nonzero.
-
-The exclusion list and count come from the `SkipPaths` preference read through macOS `defaults export`. They cover configured path entries only: Time Machine also uses sticky file exclusions, volume exclusions and system rules that cannot be enumerated completely with `tmutil`. The plist is a macOS implementation detail and may change.
+Status, backup and exclusion listings use color on terminals. Set `NO_COLOR` to disable color; redirected output is always plain text. Backup listings show timestamps when recognizable and omit the local mount paths returned by `tmutil`. When a timestamp cannot be recognized, the backup name is shown instead.
 
 ### Finding large items
 

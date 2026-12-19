@@ -82,9 +82,23 @@ class ExclusionListTests(unittest.TestCase):
         run.return_value = subprocess.CompletedProcess([], 0, plistlib.dumps({'SkipPaths': paths}))
         with patch('sys.stdout', new_callable=io.StringIO) as out:
             self.assertEqual(tzmutil.show_exclusions(), 0)
-        self.assertIn('Configured path exclusions: 2', out.getvalue())
+        self.assertEqual(out.getvalue().splitlines(), ['Configured path exclusions: 2', *['  ' + p for p in paths]])
         for path in paths:
             self.assertIn(path, out.getvalue())
+
+    def test_exclusion_list_terminal_colors(self):
+        with patch('tzmutil.exclusions', return_value=['/Build Cache']), \
+                patch('sys.stdout', new_callable=io.StringIO) as out, \
+                patch.object(out, 'isatty', return_value=True), \
+                patch.dict('os.environ', {'TERM': 'xterm'}, clear=True):
+            tzmutil.show_exclusions()
+            self.assertIn('\033[1;36mConfigured path exclusions: 1\033[0m', out.getvalue())
+            self.assertIn('\033[1;32m/Build Cache\033[0m', out.getvalue())
+            with patch.dict('os.environ', NO_COLOR='1'):
+                out.seek(0)
+                out.truncate()
+                tzmutil.show_exclusions()
+                self.assertNotIn('\033', out.getvalue())
 
     @patch('tzmutil.subprocess.run')
     def test_unavailable_preferences(self, run):

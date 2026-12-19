@@ -9,7 +9,10 @@ import ctypes.util
 import os
 import plistlib
 import re
+import select
 import subprocess
+import termios
+import tty
 import sys
 import threading
 import time
@@ -17,7 +20,6 @@ from collections import deque
 from contextlib import contextmanager, nullcontext
 from itertools import cycle
 from xml.parsers.expat import ExpatError
-from datetime import datetime
 from pathlib import Path
 
 PREFERENCES = '/Library/Preferences/com.apple.TimeMachine'
@@ -57,12 +59,12 @@ def waiting(label):
 def command(*args):
     labels = {
         'status': 'Checking backup job',
-        'latestbackup': 'Finding last completed backup',
+        'stopbackup': 'Stopping backup',
         'destinationinfo': 'Reading destinations',
         'listbackups': 'Listing backups',
         'isexcluded': 'Checking exclusions',
     }
-    label = labels.get(args[1], 'Waiting for Time Machine') if args[0] in ('tmutil', '/usr/bin/tmutil') else 'Measuring files'
+    label = labels.get(args[1], 'Waiting for Time Machine')
     try:
         # Leave the terminal clear for sudo’s password prompt.
         with nullcontext() if args[0] == "/usr/bin/sudo" else waiting(label):
@@ -149,10 +151,9 @@ def show_exclusions(scan_home=None):
     paths = exclusions()
     if paths is None:
         return 1
-    print(f'Configured path exclusions: {len(paths)}')
+    heading(f'Configured path exclusions: {len(paths)}')
     for path in paths:
-        print(f'  {path}')
-    print('This list does not enumerate sticky file exclusions, volume exclusions, or system rules.')
+        print(f'  {styled(path, "1;32")}')
     if scan_home:
         return scan_sticky(scan_home)
     return 0
@@ -238,10 +239,11 @@ def show_backups():
 
 
 def show_job():
+    """Display the job and return whether it is running, or None if unavailable."""
     code, out, err = command('tmutil', 'status')
     if code:
         print('  ' + styled('Unavailable', '1;33') + ': ' + (err or out or 'command failed'))
-        return 1
+        return None
     # tmutil returns an OpenStep property list, preceded by a descriptive line.
     start = out.find('{')
     try:
@@ -257,7 +259,7 @@ def show_job():
         print('  ' + styled('Unavailable', '1;33') + f': could not interpret tmutil status ({exc})')
         if out:
             print('  Raw status:\n' + '\n'.join('    ' + line for line in out.splitlines()))
-        return 1
+        return None
     active = running in ('1', 'true')
     print('  Job: ' + styled('Running' if active else 'Idle', '1;32' if active else '1;34'))
     if active:
@@ -271,7 +273,7 @@ def show_job():
                     print(f'  Progress: {percent:.1f}%')
             except (KeyError, ValueError, TypeError):
                 pass
-    return 0
+    return active
 
 
 def show_destinations():
@@ -319,105 +321,77 @@ def show_destinations():
     return code
 
 
-def show_last_backup():
-    code, out, err = command('tmutil', 'latestbackup', '-t')
-    if code:
-        reason = err or out or 'tmutil latestbackup failed'
-    else:
-        try:
-            if not re.fullmatch(r'\d{4}-\d{2}-\d{2}[-T]\d{6}', out):
-                raise ValueError
-            stamp = datetime.strptime(out.replace('T', '-'), '%Y-%m-%d-%H%M%S')
-        except ValueError:
-            reason = err or 'missing or invalid backup timestamp'
-        else:
-            print(f'  Last completed backup: {stamp:%Y-%m-%d %H:%M:%S}')
-            return 0
-    print(f'  Last completed backup: Unavailable ({reason.splitlines()[0]})')
-    return 1
+def show_time_machine():
+    heading('TIME MACHINE')
+    return show_job()
+
+
+def monitor_key(seconds):
+    """Read single keys while retaining Ctrl+C and restore the terminal on exit."""
+    fd = sys.stdin.fileno()
+    original = termios.tcgetattr(fd)
+    deadline = time.monotonic() + seconds
+    try:
+        tty.setcbreak(fd)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([fd], [], [], remaining)[0]:
+                return None
+            key = os.read(fd, 1).lower()
+            if not key or key == b'x':
+                return 'x'
+            if key == b'k':
+                return 'k'
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, original)
+
+
+def monitor():
+    interactive = sys.stdout.isatty() and os.environ.get('TERM') != 'dumb'
+    keyboard = sys.stdout.isatty() and sys.stdin.isatty()
+    active = None
+    notice = ''
+    try:
+        while True:
+            started = time.monotonic()
+            if interactive:
+                print('\033[H\033[2J', end='')
+            active = show_time_machine()
+            print(time.strftime('  Updated: %Y-%m-%d %H:%M:%S %Z'))
+            if notice:
+                print('  ' + notice)
+                notice = ''
+            if keyboard:
+                print('  Press k to stop the running backup, x to exit the monitor.')
+            sys.stdout.flush()
+            delay = max(0, 5 - (time.monotonic() - started))
+            if not keyboard:
+                time.sleep(delay)
+                continue
+            key = monitor_key(delay)
+            if key == 'x':
+                return 0
+            if key == 'k':
+                if active is not True:
+                    notice = 'No confirmed running backup to stop.'
+                    continue
+                code, out, err = command('tmutil', 'stopbackup')
+                notice = ('Cannot stop backup: ' + (err or out or 'command failed')
+                          if code else 'Backup cancellation requested.')
+    except KeyboardInterrupt:
+        print()
+        return int(active is None)
 
 
 def status():
     heading('DESTINATIONS')
     code = show_destinations()
     print()
-    heading('TIME MACHINE')
-    code |= show_job()
-    code |= show_last_backup()
+    code |= int(show_time_machine() is None)
+    print()
+    heading('COMPLETED BACKUPS')
+    code |= show_backups()
     return int(bool(code))
-
-
-def authorize_size_scan():
-    if os.geteuid() == 0:
-        return True
-    interactive = sys.stdin.isatty() and sys.stderr.isatty()
-    print('Administrator access is needed to scan protected backup files.', flush=True)
-    try:
-        args = ['sudo', '-v'] if interactive else ['sudo', '-n', '-v']
-        result = subprocess.run(args, check=False)
-    except OSError as exc:
-        print(f'Cannot request administrator access: {exc}', file=sys.stderr)
-        return False
-    if result.returncode:
-        print('Administrator authentication failed or is unavailable. Run this command in a terminal.', file=sys.stderr)
-        return False
-    return True
-
-
-def size(path):
-    if not authorize_size_scan():
-        return 1
-    if not path:
-        code, path, err = command('tmutil', 'latestbackup', '-m')
-        if code or not path:
-            print('Cannot find a mounted latest backup: ' + (err or path or 'no backup found'), file=sys.stderr)
-            return 1
-    heading('BACKUP SIZE')
-    print(f'  Backup: {styled(backup_label(path), "1;32")}')
-    print('  Measuring files; this may take a while...')
-    du_args = ('du', '-sk', path) if os.geteuid() == 0 else ('sudo', '-n', 'du', '-sk', path)
-    code, out, err = command(*du_args)
-    match = re.match(r'^(\d+)\s', out)
-    failed = False
-    if code:
-        if match:
-            print(f'  Backup size: at least {human_size(int(match.group(1)))} (incomplete estimate)')
-        else:
-            print('  Backup size: unavailable')
-        errors = [line for line in err.splitlines() if line.strip()]
-        if errors and all('Permission denied' in line or 'Operation not permitted' in line for line in errors):
-            print(f'  Could not read {len(errors)} item(s) due to permissions.')
-            print('  Grant Full Disk Access to your terminal; macOS may still restrict some files.')
-        elif errors:
-            print(f'  Scan reported {len(errors)} error(s). First error: {errors[0]}')
-        else:
-            print('  Scan failed without a diagnostic.')
-        failed = True
-    elif not match:
-        print('  Backup size: unavailable (could not interpret du output)')
-        failed = True
-    else:
-        print(f'  Backup size: {styled(human_size(int(match.group(1))), "1;32")} (filesystem estimate)')
-        print('  This counts files in this backup; shared data may also appear in other backups.')
-    try:
-        with waiting('Checking filesystem usage'):
-            space = os.statvfs(path)
-        total = space.f_blocks * space.f_frsize
-        used = (space.f_blocks - space.f_bfree) * space.f_frsize
-        available = space.f_bavail * space.f_frsize
-        print(f'  Backup filesystem: {human_size(used / 1024)} used of {human_size(total / 1024)}; {human_size(available / 1024)} available')
-        print('  Filesystem usage includes shared backup data and may include other data.')
-    except OSError as exc:
-        print(f'  Backup filesystem usage: unavailable ({exc})')
-        failed = True
-    list_code, backups, list_err = command('tmutil', 'listbackups')
-    if list_code:
-        print('  Backup count: unavailable (' + (list_err or backups or 'command failed') + ')')
-        failed = True
-    else:
-        count = sum(bool(line.strip()) for line in backups.splitlines())
-        print(f'  Completed backups: {count} (use backups to see dates)')
-    return int(failed)
 
 
 def human_size(kib):
@@ -595,8 +569,8 @@ def recommendations(home, top=10):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='action', required=True)
-    sub.add_parser('status', help='show destinations and quotas, job status, then last completed backup')
-    sub.add_parser('backups', help='list completed backups')
+    sub.add_parser('status', help='show destinations, quotas, job status and backup history')
+    sub.add_parser('monitor', help='refresh Time Machine job status every 5 seconds (k stops backup, x exits)')
     p = sub.add_parser('exclusions', help='list, check or change exclusions')
     p.add_argument('--scan-home', metavar='PATH', help='also scan PATH recursively for sticky exclusion metadata')
     operations = p.add_subparsers(dest='operation')
@@ -610,17 +584,14 @@ def main():
                                help='follow the item instead of its fixed path')
             modes.add_argument('--volume', dest='mode', action='store_const', const='volume',
                                help='apply to a mounted volume root')
-    p = sub.add_parser('size', help='estimate latest backup size and show backup filesystem usage')
-    p.add_argument('path', nargs='?', help='mounted backup path (default: latest backup)')
     p = sub.add_parser('recommend', help='rank included files and directories using sudo')
     p.add_argument('--top', type=int, default=10, help='items per ranking (default: 10)')
     p.add_argument('--home', default=str(Path.home()), help='home directory to inspect')
-    args = parser.parse_args()
+    args = parser.parse_args(sys.argv[1:] or ['-h'])
     if args.action == 'status':
         return status()
-    if args.action == 'backups':
-        heading('COMPLETED BACKUPS')
-        return show_backups()
+    if args.action == 'monitor':
+        return monitor()
     if args.action == 'exclusions':
         if args.operation:
             if args.scan_home is not None:
@@ -629,8 +600,6 @@ def main():
                 parser.error('PATH cannot be empty')
             return manage_exclusion(args.operation, args.path, args.mode)
         return show_exclusions(args.scan_home)
-    if args.action == 'size':
-        return size(args.path)
     if args.top < 1:
         parser.error('--top must be positive')
     return recommendations(args.home, args.top)
