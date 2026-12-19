@@ -76,6 +76,22 @@ After an add or remove, `tzmutil` retries an `[UNKNOWN]` verification after 0.5 
 
 If `tmutil` still returns `[UNKNOWN]`, check that the path exists on this Mac and belongs to the intended account. After a fixed-path change, `tzmutil` also checks for the exact path in preferences. A listed rule alone cannot confirm effective exclusion, so verification still exits with code 1.
 
+### Transfer fixed exclusions between Macs
+
+```sh
+./tzmutil.py exclusions export
+# Copy tzmutil.exclusions to the other Mac and review the paths there.
+./tzmutil.py exclusions import
+```
+
+Export replaces `tzmutil.exclusions` in the current directory with one absolute path
+per line (UTF-8, no quotes). It includes the fixed paths listed by `exclusions`.
+Sticky and volume rules are outside this list. Edit home directory names if needed.
+
+Import adds each distinct path once and leaves existing rules in place. Blank lines
+are ignored. Invalid paths stop the import before any changes. If an individual
+add or verification fails, import continues and exits with code 1 after the summary.
+
 ## 🗑️ Delete a backup
 
 **Deletion is permanent.** Copy the 12-character ID from `status` or `delete`.

@@ -178,6 +178,52 @@ def exclusions():
         return None
 
 
+EXCLUSION_FILE = Path('tzmutil.exclusions')
+
+
+def validate_exclusion_paths(paths, allow_blank=False):
+    for number, path in enumerate(paths, 1):
+        if allow_blank and not path:
+            continue
+        if not os.path.isabs(path) or any(c in path for c in '\r\n\0'):
+            raise ValueError(f'line {number} must contain one absolute path: {path!r}')
+
+
+def export_exclusions():
+    paths = exclusions()
+    if paths is None:
+        return 1
+    try:
+        validate_exclusion_paths(paths)
+        # Replace only after a complete write, preserving any previous export on failure.
+        with tempfile.TemporaryDirectory(dir=EXCLUSION_FILE.parent) as folder:
+            staged = Path(folder) / EXCLUSION_FILE.name
+            with staged.open('w', encoding='utf-8') as stream:
+                for path in paths:
+                    stream.write(path + '\n')
+            staged.replace(EXCLUSION_FILE)
+    except (OSError, ValueError) as exc:
+        print(f'Cannot export to {EXCLUSION_FILE}: {exc}', file=sys.stderr)
+        return 1
+    print(f'Exported {len(paths)} fixed path exclusions to {EXCLUSION_FILE}.')
+    return 0
+
+
+def import_exclusions():
+    try:
+        with EXCLUSION_FILE.open(encoding='utf-8') as stream:
+            paths = [line.rstrip('\n') for line in stream]
+        validate_exclusion_paths(paths, allow_blank=True)
+    except (OSError, ValueError) as exc:
+        print(f'Cannot import from {EXCLUSION_FILE}: {exc}', file=sys.stderr)
+        return 1
+
+    unique = dict.fromkeys(path for path in paths if path)
+    failed = sum(manage_exclusion('add', path, 'fixed') != 0 for path in unique)
+    print(f'Fixed path exclusions verified: {len(unique) - failed}. Failed or unverified: {failed}.')
+    return int(bool(failed))
+
+
 def show_exclusions(scan_home=None):
     paths = exclusions()
     if paths is None:
@@ -1150,9 +1196,11 @@ def main():
     p = sub.add_parser('schedule', help='show, set or remove the daily backup time')
     p.add_argument('value', nargs='?', metavar='HH:MM|disable', help='local time or disable to restore macOS scheduling')
     sub.add_parser('monitor', help='refresh Time Machine job status every 5')
-    p = sub.add_parser('exclusions', help='list, check or change exclusions')
+    p = sub.add_parser('exclusions', help='list, check, change, export or import exclusions')
     p.add_argument('--scan-home', metavar='PATH', help='also scan PATH recursively for sticky exclusion metadata')
     operations = p.add_subparsers(dest='operation')
+    operations.add_parser('export', help='write fixed paths to tzmutil.exclusions')
+    operations.add_parser('import', help='add fixed paths from tzmutil.exclusions')
     for operation in ('check', 'add', 'remove'):
         action = operations.add_parser(operation, help=f'{operation} an exclusion')
         action.add_argument('path', metavar='PATH', type=str)
@@ -1188,6 +1236,10 @@ def main():
         if args.operation:
             if args.scan_home is not None:
                 parser.error('--scan-home is only available when listing exclusions')
+            if args.operation == 'export':
+                return export_exclusions()
+            if args.operation == 'import':
+                return import_exclusions()
             if not args.path:
                 parser.error('PATH cannot be empty')
             return manage_exclusion(args.operation, args.path, args.mode)

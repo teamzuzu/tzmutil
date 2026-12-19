@@ -1,6 +1,8 @@
 import io
 import plistlib
 import subprocess
+import tempfile
+from pathlib import Path
 import unittest
 from unittest.mock import call, patch
 
@@ -141,3 +143,54 @@ class ExclusionListTests(unittest.TestCase):
             with patch('sys.stderr', new_callable=io.StringIO) as err:
                 self.assertEqual(tzmutil.show_exclusions(), 1)
             self.assertIn('access denied' if code else 'Cannot read', err.getvalue())
+
+
+class ExclusionTransferTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.file = Path(folder.name) / 'tzmutil.exclusions'
+        override = patch('tzmutil.EXCLUSION_FILE', self.file)
+        override.start()
+        self.addCleanup(override.stop)
+
+    def invoke(self, operation):
+        with patch('sys.argv', ['tzmutil', 'exclusions', operation]), \
+                patch('sys.stdout', new_callable=io.StringIO) as out, \
+                patch('sys.stderr', new_callable=io.StringIO) as err:
+            code = tzmutil.main()
+        return code, out.getvalue(), err.getvalue()
+
+    @patch('tzmutil.manage_exclusion', return_value=0)
+    def test_round_trip(self, manage):
+        paths = ['/Users/simonc/.codex', '/Users/simonc/Build Cache', '/tmp/Café ']
+        with patch('tzmutil.exclusions', return_value=paths):
+            self.assertEqual(self.invoke('export')[0], 0)
+        self.assertEqual(self.file.read_text(), '\n'.join(paths) + '\n')
+        self.assertEqual(self.invoke('import')[0], 0)
+        self.assertEqual(manage.call_args_list, [call('add', p, 'fixed') for p in paths])
+
+    def test_preserve_export_on_error(self):
+        self.file.write_text('/original\n')
+        for paths in (None, ['/broken\n/path']):
+            with patch('tzmutil.exclusions', return_value=paths):
+                self.assertEqual(self.invoke('export')[0], 1)
+            self.assertEqual(self.file.read_text(), '/original\n')
+
+    @patch('tzmutil.manage_exclusion')
+    def test_missing_or_invalid_file(self, manage):
+        self.assertEqual(self.invoke('import')[0], 1)
+        self.file.write_text('/valid\n\nrelative\n')
+        code, _, err = self.invoke('import')
+        self.assertEqual(code, 1)
+        self.assertIn('line 3', err)
+        manage.assert_not_called()
+
+    @patch('tzmutil.manage_exclusion', side_effect=[1, 0])
+    def test_partial_failure(self, manage):
+        self.file.write_bytes(b'/first\r\n\r\n/first\r\n/second path')
+        code, out, _ = self.invoke('import')
+        self.assertEqual(code, 1)
+        self.assertIn('verified: 1. Failed or unverified: 1', out)
+        self.assertEqual(manage.call_args_list, [
+            call('add', '/first', 'fixed'), call('add', '/second path', 'fixed')])
