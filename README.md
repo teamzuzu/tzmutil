@@ -1,10 +1,14 @@
 # Time Machine reporting wrapper
 
-A Python 3 wrapper for macOS `tmutil`. Only `exclusions add` and `exclusions remove` change Time Machine settings.
+A Python 3 wrapper for macOS `tmutil`. Exclusion and schedule changes modify Time Machine settings. The monitor can also stop a running backup.
 
 ```sh
 ./tzmutil.py                        # show help, same as -h
-./tzmutil.py status                 # destinations, quotas, job status and backup history
+./tzmutil.py status                 # destinations, quotas, job status, schedule and backup history
+./tzmutil.py backup-now             # request a backup and monitor progress
+./tzmutil.py schedule               # show the current schedule
+./tzmutil.py schedule 02:00         # request a daily backup at 02:00 local time
+./tzmutil.py schedule disable       # remove the custom time and restore native scheduling
 ./tzmutil.py monitor                # refresh job status every 5 seconds (k stops backup, x exits)
 ./tzmutil.py exclusions             # configured path exclusions
 ./tzmutil.py exclusions --scan-home "$HOME" # also scan for sticky exclusions
@@ -12,6 +16,16 @@ A Python 3 wrapper for macOS `tmutil`. Only `exclusions add` and `exclusions rem
 ./tzmutil.py recommend --top 25     # show 25 of each
 ./tzmutil.py recommend --home /Users/otheruser
 ```
+
+`backup-now` requests a manual backup without changing the schedule. Time Machine skips starting a second backup if one is already running. A successful request opens the monitor automatically. Press `x` to exit and leave the backup running.
+
+### Scheduling backups
+
+`schedule` and `status` show the current frequency and scheduler. Native macOS preferences report a frequency such as Daily, without a fixed start time. These preferences are an implementation detail and may change.
+
+Use a 24-hour local time to install a system-wide launchd job. Changes require administrator access via `sudo` and may require Full Disk Access. The job runs `tmutil startbackup --auto --rotation` without needing a logged-in user or a copy of this repository. It uses Time Machine's configured destinations. A sleeping Mac can run the job on wake. The time is a request, and a backup still depends on destination availability and macOS conditions.
+
+The file `/Library/LaunchDaemons/com.teamzuzu.tzmutil.daily.plist` stores the schedule and original automatic backup setting. After loading the job, tzmutil turns off native automatic scheduling to avoid duplicates. Changing the time preserves the original setting. Use `schedule disable` to restore it, including manual mode if previously selected. The command checks the saved frequency when restoring automatic backups. If the frequency changed, restore it in Time Machine settings and retry. With no custom job, `schedule disable` leaves macOS settings alone.
 
 ### Managing exclusions
 
@@ -33,11 +47,15 @@ Changes affect future backups. The default rule stays at the specified path. A s
 
 `status` shows each configured destination and its Time Machine quota in GB when reported. The quota is a limit, not remaining space. Network URLs omit login details. The report ends with the completed backup list.
 
-`monitor` shows just the TIME MACHINE section of `status`, including phase and progress when available. It refreshes immediately and every five seconds, even when idle or after a failed query. Each update includes the local date, time and time zone. In a terminal, press `k` without Enter to request cancellation of the running backup via `tmutil stopbackup`. The monitor keeps refreshing. Press `x` or Ctrl+C to exit the monitor without stopping the backup. Redirected output appends each update without terminal control codes.
+`monitor` shows the current job, phase and progress. During a backup it displays the data and file counts reported by Time Machine, their estimated totals when available, and Time Machine’s estimated time remaining (HH:MM:SS).
+
+Speed measures the change in reported bytes over the last two samples. Average measures the same change since the first continuous sample in this phase. Both measure backup progress rather than network traffic. Rates start after two readings and reset on a phase or destination change, a missing or decreasing byte count, or an idle or failed status update.
+
+The monitor refreshes immediately and every five seconds, even when idle or after a failed query. Each update includes the local date, time and time zone. In a terminal, press `k` without Enter to request cancellation of the running backup via `tmutil stopbackup`. The monitor keeps refreshing. Press `x` or Ctrl+C to exit the monitor without stopping the backup. Redirected output appends each update without terminal control codes.
 
 In an interactive terminal, slow Time Machine queries and home directory scans show a spinner with the current operation and elapsed seconds. It disappears when the operation finishes and stays off when output is redirected.
 
-Status, backup and exclusion listings use color on terminals. Set `NO_COLOR` to disable color; redirected output is always plain text. Backup listings show timestamps when recognizable and omit the local mount paths returned by `tmutil`. When a timestamp cannot be recognized, the backup name is shown instead.
+The monitor, status report and exclusion list use color on terminals. Set `NO_COLOR` to disable color; redirected output is always plain text. Backup listings show timestamps when recognizable and omit the local mount paths returned by `tmutil`. When a timestamp cannot be recognized, the backup name is shown instead.
 
 ### Finding large items
 

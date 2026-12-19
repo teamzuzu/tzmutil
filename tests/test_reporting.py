@@ -43,9 +43,25 @@ class ReportingTests(unittest.TestCase):
                     self.assertRaises(SystemExit) as exit_code:
                 tzmutil.main()
             self.assertEqual(exit_code.exception.code, 0)
-            self.assertIn('usage:', out.getvalue())
+            self.assertIn('usage: tzmutil [-h] COMMAND ...', out.getvalue())
+            self.assertNotIn('{', out.getvalue())
+            self.assertEqual(out.getvalue().count('backup-now'), 1)
             outputs.append(out.getvalue())
         self.assertEqual(*outputs)
+
+    def test_backup_now(self):
+        for result in [(0, '', ''), (1, '', 'destination unavailable')]:
+            with patch('sys.argv', ['tzmutil', 'backup-now']), patch('tzmutil.monitor', return_value=0) as monitor, \
+                    patch('tzmutil.command', return_value=result) as command, \
+                    contextlib.redirect_stdout(io.StringIO()) as out, \
+                    contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(tzmutil.main(), result[0])
+            command.assert_called_once_with('tmutil', 'startbackup')
+            if result[0]:
+                self.assertIn(result[2], err.getvalue())
+                monitor.assert_not_called()
+            else:
+                monitor.assert_called_once_with()
 
     def test_monitor_refreshes_only_job_and_recovers(self):
         running = SimpleNamespace(stdout='{"Running":1,"BackupPhase":"Copying","Progress":{"Percent":0.334}}')
@@ -66,7 +82,9 @@ class ReportingTests(unittest.TestCase):
             self.assertIn(label, out.getvalue())
         self.assertNotIn('\033', out.getvalue())
 
-    def test_status_lists_backups_without_latest(self):
+    @patch('tzmutil.read_job', return_value=None)
+    @patch('tzmutil.preferences', return_value={'AutoBackup': 1, 'AutoBackupInterval': 86400})
+    def test_status_lists_backups_without_latest(self, prefs, job):
         history = '/Volumes/Backup Disk/2026-12-16-120000.backup\n/Volumes/Backup Disk/2026-12-17-182106.backup'
         data = plistlib.dumps({'Destinations': [
             dict(Name='TimeMachine', Kind='Network', URL='smb://user@nas/TimeMachine', QuotaGB=302),
@@ -82,6 +100,7 @@ class ReportingTests(unittest.TestCase):
                           ('tmutil', 'listbackups')])
         self.assertLess(out.getvalue().index('Quota: Not reported'), out.getvalue().index('Job: Idle'))
         self.assertNotIn('Last completed backup', out.getvalue())
+        self.assertIn('Schedule: Daily\n  Scheduler: macOS', out.getvalue())
         self.assertNotIn('EXCLUSIONS', out.getvalue())
         for label in ('smb://nas/TimeMachine', 'Quota: 302 GB', 'Backup Disk', 'Quota: Not reported'):
             self.assertIn(label, out.getvalue())
@@ -91,7 +110,7 @@ class ReportingTests(unittest.TestCase):
         self.assertLess(out.getvalue().index('Job: Idle'), out.getvalue().index('2026-12-16 12:00:00'))
 
     def test_status_reports_history_failure(self):
-        with patch.object(tzmutil, 'show_destinations', return_value=0), \
+        with patch('tzmutil.show_schedule', return_value=0), patch.object(tzmutil, 'show_destinations', return_value=0), \
                 patch.object(tzmutil, 'show_job', return_value=False), \
                 patch.object(tzmutil, 'command', return_value=(1, '', 'Full Disk Access required')), \
                 contextlib.redirect_stdout(io.StringIO()) as out:
@@ -122,6 +141,7 @@ class ReportingTests(unittest.TestCase):
 
 
 class MonitorKeyTests(unittest.TestCase):
+    @patch.dict('os.environ', NO_COLOR='1')
     def test_stop_key(self):
         for active, response, message in [
             (True, (0, '', ''), 'cancellation requested'),

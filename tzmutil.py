@@ -11,6 +11,7 @@ import plistlib
 import re
 import select
 import subprocess
+import tempfile
 import termios
 import tty
 import sys
@@ -59,6 +60,7 @@ def waiting(label):
 def command(*args):
     labels = {
         'status': 'Checking backup job',
+        'startbackup': 'Requesting backup',
         'stopbackup': 'Stopping backup',
         'destinationinfo': 'Reading destinations',
         'listbackups': 'Listing backups',
@@ -126,16 +128,21 @@ def manage_exclusion(operation, path, mode):
     return 0
 
 
+def preferences():
+    result = subprocess.run(['/usr/bin/defaults', 'export', PREFERENCES, '-'],
+                            capture_output=True, check=False)
+    if result.returncode:
+        raise ValueError(result.stderr.decode(errors='replace').strip()
+                         or f'defaults exited with status {result.returncode}')
+    data = plistlib.loads(result.stdout)
+    if not isinstance(data, dict):
+        raise ValueError('unexpected Time Machine preferences format')
+    return data
+
+
 def exclusions():
     try:
-        result = subprocess.run(['/usr/bin/defaults', 'export', PREFERENCES, '-'],
-                                capture_output=True, check=False)
-        if result.returncode:
-            raise ValueError(result.stderr.decode(errors='replace').strip()
-                             or f'defaults exited with status {result.returncode}')
-        data = plistlib.loads(result.stdout)
-        if not isinstance(data, dict):
-            raise ValueError('unexpected Time Machine preferences format')
+        data = preferences()
         paths = data.get('SkipPaths')
         if not isinstance(paths, list):
             raise ValueError('SkipPaths is not present or is not a list')
@@ -238,7 +245,79 @@ def show_backups():
     return 0
 
 
-def show_job():
+def counter(value):
+    """plutil may return OpenStep counters as strings."""
+    text = str(value)
+    if re.fullmatch(r'[0-9]{1,20}', text):
+        return int(text)
+    return None
+
+
+def remaining_time(value):
+    try:
+        if isinstance(value, bool) or float(value) < 0:
+            return 'Unavailable'
+        seconds = int(float(value))
+    except (TypeError, ValueError, OverflowError):
+        return 'Unavailable'
+    hours, seconds = divmod(seconds, 3600)
+    minutes, seconds = divmod(seconds, 60)
+    return f'{hours:02d}:{minutes:02d}:{seconds:02d}'
+
+
+class MonitorProgress:
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.session = self.first = self.previous = None
+
+    def rates(self, session, count):
+        if count is None:
+            self.reset()
+            return 'Unavailable', 'Unavailable'
+        now = time.monotonic()
+        sample = (now, count)
+        if (session != self.session or self.previous is None
+                or count < self.previous[1] or now <= self.previous[0]):
+            self.session = session
+            self.first = self.previous = sample
+            return 'Waiting for next update', 'Waiting for next update'
+
+        def rate(baseline):
+            elapsed = now - baseline[0]
+            return human_size((count - baseline[1]) / elapsed / 1024) + '/s'
+
+        result = rate(self.previous), rate(self.first)
+        self.previous = sample
+        return result
+
+    def display(self, data, progress):
+        copied = counter(progress.get('bytes'))
+        files = counter(progress.get('files'))
+        session = (data.get('DestinationID'), data.get('BackupPhase'), data.get('BackupID'))
+        speed, average = self.rates(session, copied)
+
+        def counts(value, total, formatter):
+            current = formatter(value) if value is not None else 'Unavailable'
+            target = counter(total)
+            return current if target is None else f'{current} / {formatter(target)}'
+
+        print()
+        def metric(label, value, color):
+            if value.startswith(('Unavailable', 'Waiting')):
+                color = '33'
+            print(f'  {label + ":":<11}' + styled(value, color))
+
+        metric('Data', counts(copied, progress.get('totalBytes'), lambda n: human_size(n / 1024)), '1;36')
+        metric('Files', counts(files, progress.get('totalFiles'), lambda n: f'{n:,}'), '1;36')
+        metric('Speed', speed, '1;32')
+        metric('Average', average, '1;32')
+        metric('Remaining', remaining_time(progress.get('TimeRemaining')), '1;35')
+        print()
+
+
+def show_job(metrics=None):
     """Display the job and return whether it is running, or None if unavailable."""
     code, out, err = command('tmutil', 'status')
     if code:
@@ -264,15 +343,22 @@ def show_job():
     print('  Job: ' + styled('Running' if active else 'Idle', '1;32' if active else '1;34'))
     if active:
         if data.get('BackupPhase'):
-            print(f"  Phase: {data['BackupPhase']}")
+            phase = str(data['BackupPhase'])
+            print('  Phase: ' + (styled(phase, '1;36') if metrics else phase))
         progress = data.get('Progress')
-        if isinstance(progress, dict):
+        if not isinstance(progress, dict):
+            progress = {}
+        for value in (data.get('Percent'), progress.get('Percent')):
             try:
-                percent = float(progress['Percent']) * 100
-                if 0 <= percent <= 100:
-                    print(f'  Progress: {percent:.1f}%')
-            except (KeyError, ValueError, TypeError):
-                pass
+                percent = float(value) * 100
+            except (ValueError, TypeError, OverflowError):
+                continue
+            if not isinstance(value, bool) and 0 <= percent <= 100:
+                value = f'{percent:.1f}%'
+                print('  Progress: ' + (styled(value, '1;32') if metrics else value))
+                break
+        if metrics is not None:
+            metrics.display(data, progress)
     return active
 
 
@@ -321,9 +407,9 @@ def show_destinations():
     return code
 
 
-def show_time_machine():
+def show_time_machine(metrics=None):
     heading('TIME MACHINE')
-    return show_job()
+    return show_job(metrics)
 
 
 def monitor_key(seconds):
@@ -349,6 +435,7 @@ def monitor_key(seconds):
 def monitor():
     interactive = sys.stdout.isatty() and os.environ.get('TERM') != 'dumb'
     keyboard = sys.stdout.isatty() and sys.stdin.isatty()
+    metrics = MonitorProgress()
     active = None
     notice = ''
     try:
@@ -356,13 +443,16 @@ def monitor():
             started = time.monotonic()
             if interactive:
                 print('\033[H\033[2J', end='')
-            active = show_time_machine()
-            print(time.strftime('  Updated: %Y-%m-%d %H:%M:%S %Z'))
+            active = show_time_machine(metrics)
+            if not active:
+                metrics.reset()
+            print('  Updated: ' + styled(time.strftime('%Y-%m-%d %H:%M:%S %Z'), '36'))
             if notice:
-                print('  ' + notice)
+                print('  ' + styled(notice, '1;33'))
                 notice = ''
             if keyboard:
-                print('  Press k to stop the running backup, x to exit the monitor.')
+                print('  Press ' + styled('k', '1;31') + ' to stop the running backup, '
+                      + styled('x', '1;36') + ' to exit the monitor.')
             sys.stdout.flush()
             delay = max(0, 5 - (time.monotonic() - started))
             if not keyboard:
@@ -383,11 +473,194 @@ def monitor():
         return int(active is None)
 
 
+SCHEDULE_LABEL = 'com.teamzuzu.tzmutil.daily'
+SCHEDULE_FILE = Path('/Library/LaunchDaemons') / (SCHEDULE_LABEL + '.plist')
+SCHEDULE_TARGET = 'system/' + SCHEDULE_LABEL
+SCHEDULE_ERRORS = (OSError, ValueError, plistlib.InvalidFileException, ExpatError)
+
+
+def native_schedule():
+    prefs = preferences()
+    enabled = prefs.get('AutoBackup')
+    interval = prefs.get('AutoBackupInterval')
+    if enabled not in (0, 1):
+        raise ValueError('missing or invalid AutoBackup preference')
+    if interval is not None and (type(interval) is not int or interval <= 0):
+        raise ValueError('invalid AutoBackupInterval preference')
+    return bool(enabled), interval
+
+
+def daily_job(clock, original):
+    hour, minute = map(int, clock.split(':'))
+    enabled, interval = original
+    return {
+        'Label': SCHEDULE_LABEL,
+        'ProgramArguments': ['/usr/bin/tmutil', 'startbackup', '--auto', '--rotation'],
+        'StartCalendarInterval': {'Hour': hour, 'Minute': minute},
+        'EnvironmentVariables': {
+            'TZMUTIL_PREVIOUS_AUTO': str(int(enabled)),
+            'TZMUTIL_PREVIOUS_INTERVAL': str(interval or 0),
+        },
+    }
+
+
+def read_job():
+    try:
+        data = SCHEDULE_FILE.read_bytes()
+    except FileNotFoundError:
+        return None
+    job = plistlib.loads(data)
+    try:
+        calendar = job['StartCalendarInterval']
+        clock = f"{calendar['Hour']:02d}:{calendar['Minute']:02d}"
+        saved = job['EnvironmentVariables']
+        original = (bool(int(saved['TZMUTIL_PREVIOUS_AUTO'])), int(saved['TZMUTIL_PREVIOUS_INTERVAL']) or None)
+        if not valid_clock(clock) or job != daily_job(clock, original):
+            raise ValueError
+    except (KeyError, TypeError, ValueError):
+        raise ValueError(f'Unrecognized schedule file: {SCHEDULE_FILE}') from None
+    return clock, original
+
+
+def valid_clock(value):
+    return re.fullmatch(r'(?:[01][0-9]|2[0-3]):[0-5][0-9]', value)
+
+
+def schedule_command(*args):
+    result = subprocess.run(args, capture_output=True, text=True, check=False)
+    if result.returncode:
+        raise OSError(result.stderr.strip() or result.stdout.strip() or f'{args[1]} failed')
+
+
+def job_loaded():
+    result = subprocess.run(['/bin/launchctl', 'print', SCHEDULE_TARGET],
+                            capture_output=True, text=True, check=False)
+    if not result.returncode:
+        return True
+    if 'Could not find service' in result.stderr:
+        return False
+    raise OSError(result.stderr.strip() or 'Cannot query launchd')
+
+
+def show_schedule():
+    try:
+        enabled, interval = native_schedule()
+        job = read_job()
+        if job:
+            if not job_loaded():
+                raise ValueError(f'daily job at {job[0]} is not loaded')
+            print(f'  Schedule: Daily at {job[0]} (local time)')
+            print('  Scheduler: tzmutil')
+            if enabled:
+                print('  Warning: macOS automatic backups are also enabled.')
+                return 1
+        else:
+            frequency = {3600: 'Hourly', 86400: 'Daily', 604800: 'Weekly'}
+            if not enabled:
+                label = 'Manual'
+            elif interval is None:
+                label = 'Automatic (frequency unavailable)'
+            else:
+                label = frequency.get(interval, f'Every {interval} seconds')
+            print(f'  Schedule: {label}')
+            print('  Scheduler: macOS')
+            return int(enabled and interval is None)
+        return 0
+    except SCHEDULE_ERRORS as exc:
+        print(f'  Schedule: Unavailable ({exc})')
+        return 1
+
+
+def install_job(job):
+    # Write in the destination directory so launchd never sees a partial plist.
+    with tempfile.NamedTemporaryFile(dir=SCHEDULE_FILE.parent, delete=False) as tmp:
+        name = Path(tmp.name)
+        try:
+            plistlib.dump(daily_job(*job), tmp)
+            tmp.flush()
+            os.fchmod(tmp.fileno(), 0o644)
+            os.replace(name, SCHEDULE_FILE)
+        finally:
+            name.unlink(missing_ok=True)
+    schedule_command('/bin/launchctl', 'bootstrap', 'system', str(SCHEDULE_FILE))
+    if not job_loaded():
+        raise OSError('launchd did not load the daily backup job')
+
+
+def set_native(enabled):
+    schedule_command('/usr/bin/tmutil', 'enable' if enabled else 'disable')
+    if native_schedule()[0] != enabled:
+        raise OSError('macOS did not confirm the automatic backup setting')
+
+
+def change_schedule(value):
+    old = read_job()
+    if not old and value == 'disable':
+        return
+    current = native_schedule()
+    loaded = job_loaded()
+    if loaded and not old:
+        raise ValueError('A launchd job already uses the tzmutil label without a matching file')
+    original = old[1] if old else current
+    if value == 'disable':
+        # Keep the daily job until native scheduling has been restored.
+        if current[0] != original[0]:
+            set_native(original[0])
+        if original[0] and original[1] and native_schedule()[1] != original[1]:
+            raise ValueError(f'Check the original {original[1]}-second frequency in Time Machine settings '
+                             'before retrying schedule disable')
+        if loaded:
+            schedule_command('/bin/launchctl', 'bootout', SCHEDULE_TARGET)
+        SCHEDULE_FILE.unlink()
+        return
+
+    if loaded:
+        schedule_command('/bin/launchctl', 'bootout', SCHEDULE_TARGET)
+    try:
+        install_job((value, original))
+        if current[0]:
+            set_native(False)
+    except SCHEDULE_ERRORS as exc:
+        try:
+            if current[0] and not native_schedule()[0]:
+                set_native(True)
+            if job_loaded():
+                schedule_command('/bin/launchctl', 'bootout', SCHEDULE_TARGET)
+            if old:
+                install_job(old)
+            else:
+                SCHEDULE_FILE.unlink(missing_ok=True)
+        except SCHEDULE_ERRORS as rollback:
+            raise OSError(f'{exc}. Could not restore previous schedule: {rollback}') from exc
+        raise
+
+
+def schedule(value):
+    if value is None:
+        return show_schedule()
+    if value != 'disable' and not valid_clock(value):
+        print('Use a 24-hour local time (HH:MM) or disable.', file=sys.stderr)
+        return 2
+    try:
+        if os.geteuid() != 0:
+            args = ['/usr/bin/sudo']
+            if not sys.stdin.isatty():
+                args.append('-n')
+            args.extend(['/usr/bin/python3', '-I', '-S', os.path.abspath(__file__), 'schedule', value])
+            return subprocess.run(args, check=False).returncode
+        change_schedule(value)
+        return show_schedule()
+    except SCHEDULE_ERRORS as exc:
+        print(f'Cannot change backup schedule: {exc}', file=sys.stderr)
+        return 1
+
+
 def status():
     heading('DESTINATIONS')
     code = show_destinations()
     print()
     code |= int(show_time_machine() is None)
+    code |= show_schedule()
     print()
     heading('COMPLETED BACKUPS')
     code |= show_backups()
@@ -566,11 +839,21 @@ def recommendations(home, top=10):
     return int(bool(errors))
 
 
+class CommandHelp(argparse.HelpFormatter):
+    def _format_action(self, action):
+        if isinstance(action, argparse._SubParsersAction):
+            return ''.join(self._format_action(item) for item in action._get_subactions())
+        return super()._format_action(action)
+
+
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    sub = parser.add_subparsers(dest='action', required=True)
-    sub.add_parser('status', help='show destinations, quotas, job status and backup history')
-    sub.add_parser('monitor', help='refresh Time Machine job status every 5 seconds (k stops backup, x exits)')
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=CommandHelp)
+    sub = parser.add_subparsers(dest='action', required=True, title='commands', metavar='COMMAND')
+    sub.add_parser('status', help='show destinations and backup info')
+    sub.add_parser('backup-now', help='request a backup and monitor progress')
+    p = sub.add_parser('schedule', help='show, set or remove the daily backup time')
+    p.add_argument('value', nargs='?', metavar='HH:MM|disable', help='local time or disable to restore macOS scheduling')
+    sub.add_parser('monitor', help='refresh Time Machine job status every 5')
     p = sub.add_parser('exclusions', help='list, check or change exclusions')
     p.add_argument('--scan-home', metavar='PATH', help='also scan PATH recursively for sticky exclusion metadata')
     operations = p.add_subparsers(dest='operation')
@@ -590,6 +873,13 @@ def main():
     args = parser.parse_args(sys.argv[1:] or ['-h'])
     if args.action == 'status':
         return status()
+    if args.action == 'backup-now':
+        code = report_command('tmutil', 'startbackup')
+        if code:
+            return code
+        return monitor()
+    if args.action == 'schedule':
+        return schedule(args.value)
     if args.action == 'monitor':
         return monitor()
     if args.action == 'exclusions':
