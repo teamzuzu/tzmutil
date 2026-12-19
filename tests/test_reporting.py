@@ -50,6 +50,21 @@ class ReportingTests(unittest.TestCase):
             outputs.append(out.getvalue())
         self.assertEqual(*outputs)
 
+    def test_invalid_command_shows_full_help(self):
+        for prefix in ([], ['exclusions']):
+            with patch('sys.argv', ['tzmutil', *prefix, '-h']), \
+                    contextlib.redirect_stdout(io.StringIO()) as help_text, self.assertRaises(SystemExit):
+                tzmutil.main()
+            with patch('sys.argv', ['tzmutil', *prefix, 'oops']), \
+                    contextlib.redirect_stdout(io.StringIO()) as out, \
+                    contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit) as result:
+                tzmutil.main()
+            self.assertEqual(result.exception.code, 2)
+            self.assertEqual(out.getvalue(), '')
+            self.assertTrue(err.getvalue().startswith(help_text.getvalue()))
+            self.assertIn('invalid choice', err.getvalue())
+            self.assertIn('oops', err.getvalue())
+
     def test_terminal_palette_preserves_plain_output(self):
         def render(env):
             with patch.dict('os.environ', env, clear=True), patch('sys.argv', ['tzmutil', '-h']), \

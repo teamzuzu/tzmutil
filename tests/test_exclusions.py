@@ -62,6 +62,39 @@ class ExclusionTests(unittest.TestCase):
             self.assertIn('verification failed', err)
             self.assertIn(result[2] or result[1], err)
 
+    @patch('tzmutil.time.sleep')
+    def test_transient_unknown(self, sleep):
+        unknown = (0, '[UNKNOWN]   ' + self.path, '')
+        confirmed = (0, '[Excluded]  ' + self.path, '')
+        code, out, err, calls = self.invoke(['add'], [(0, '', ''), unknown, confirmed])
+        self.assertEqual(code, 0, err)
+        self.assertIn('excluded', out)
+        sleep.assert_called_once_with(0.5)
+        self.assertEqual(calls[1:], [call('tmutil', 'isexcluded', self.path)] * 2)
+
+    @patch('tzmutil.time.sleep')
+    def test_unknown_fixed_path(self, sleep):
+        self.path = '/Users/simonc/.codex'
+        result = '[UNKNOWN]   /Users/simonc/.codex'
+        for operation, paths, expected in [('add', [self.path], 'path listed'),
+                                           ('remove', [], 'path not listed')]:
+            with patch('tzmutil.os.stat', side_effect=FileNotFoundError(2, 'No such file')), \
+                    patch('tzmutil.exclusions', return_value=paths):
+                code, out, err, _ = self.invoke([operation], [(0, '', '')] + [(0, result, '')] * 3)
+            self.assertEqual(sleep.call_args_list, [call(0.5), call(1)])
+            sleep.reset_mock()
+            self.assertEqual(code, 1)
+            self.assertFalse(out)
+            for message in (result, 'No such file', expected, 'remains unknown'):
+                self.assertIn(message, err)
+
+    def test_unknown_existing_path(self):
+        with patch('tzmutil.os.stat'), patch('tzmutil.exclusions') as paths:
+            code, _, err, _ = self.invoke(['check'], [(0, '[UNKNOWN]   ' + self.path, '')])
+        self.assertEqual(code, 1)
+        self.assertIn('path exists', err)
+        paths.assert_not_called()
+
     def test_still_excluded(self):
         code, out, err, _ = self.invoke(['remove'], [(0, '', ''), (0, '[Excluded] ' + self.path, '')])
         self.assertEqual(code, 1)

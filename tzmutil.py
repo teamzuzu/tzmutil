@@ -112,13 +112,35 @@ def manage_exclusion(operation, path, mode):
         if err:
             print(err, file=sys.stderr)
 
-    code, out, err = command('tmutil', 'isexcluded', target)
-    match = re.fullmatch(r'\[(Excluded|Included)\]\s+(.+)', out)
-    if code or not match or match[2] != target:
+    for delay in (0, 0.5, 1) if changing else (0,):
+        if delay:
+            time.sleep(delay)
+        code, out, err = command('tmutil', 'isexcluded', target)
+        match = re.fullmatch(r'\[(Excluded|Included|UNKNOWN)\]\s+(.+)', out)
+        unknown = bool(match and match[2] == target and match[1] == 'UNKNOWN')
+        if code or err or not unknown:
+            break
+    if code or not match or match[2] != target or unknown:
         if changing:
             print('The change may have taken effect, but verification failed.', file=sys.stderr)
         print(f'Exclusion status unavailable for {target}: '
               + (err or out or 'no result'), file=sys.stderr)
+        if unknown:
+            if err:
+                print(out, file=sys.stderr)
+            try:
+                os.stat(target)
+            except OSError as exc:
+                print(f'Cannot access {target}: {exc.strerror}', file=sys.stderr)
+            else:
+                print('The path exists, but Time Machine could not determine its status.',
+                      file=sys.stderr)
+            if changing and mode == 'fixed':
+                paths = exclusions()
+                if paths is not None:
+                    presence = 'listed' if target in paths else 'not listed'
+                    print(f'Exact fixed path {presence} in Time Machine preferences. '
+                          'Effective status remains unknown.', file=sys.stderr)
         return 1
 
     state = match[1]
@@ -541,6 +563,73 @@ def read_destinations():
         return None
 
     return destinations
+
+
+def quota_destination(destination_id):
+    destinations = read_destinations()
+    if destinations is None:
+        return None
+    if not destinations:
+        print('No Time Machine destinations configured.', file=sys.stderr)
+        return None
+    if destination_id is None and len(destinations) > 1:
+        print('Choose a destination with --destination ID. See status for IDs.', file=sys.stderr)
+        return None
+    matches = []
+    for dest in destinations:
+        if not isinstance(dest, dict):
+            continue
+        identifier = dest.get('ID')
+        if not isinstance(identifier, str) or not identifier.strip():
+            continue
+        if destination_id is None or identifier.lower() == destination_id.lower():
+            matches.append(dest)
+    if len(matches) != 1:
+        print('Cannot identify a unique destination. Check the ID in status.', file=sys.stderr)
+        return None
+    return matches[0]
+
+
+def set_quota(gb, destination_id):
+    dest = quota_destination(destination_id)
+    if dest is None:
+        return 1
+    identifier = dest['ID']
+    label = f"{dest.get('Name') or 'Destination'} ({identifier})"
+    current = dest.get('QuotaGB')
+    known = type(current) is int and current > 0
+    if known and current == gb:
+        print(f'{label} already has a quota of {gb} GB.')
+        return 0
+    if not known or gb < current:
+        previous = f'{current} GB' if known else 'unknown'
+        print(f'{label} quota change from {previous} to {gb} GB.')
+        try:
+            confirmed = input('Apply this quota? [y/N] ').strip().lower() in ('y', 'yes')
+        except (EOFError, KeyboardInterrupt):
+            confirmed = False
+        if not confirmed:
+            print('Quota unchanged.', file=sys.stderr)
+            return 1
+
+    args = ['/usr/bin/tmutil', 'setquota', identifier, str(gb)]
+    if os.geteuid() != 0:
+        args = ['/usr/bin/sudo'] + ([] if sys.stdin.isatty() else ['-n']) + args
+    code, out, err = command(*args)
+    if code:
+        print(f'Cannot set quota for {label}: ' + (err or out or 'command failed'), file=sys.stderr)
+        return 1
+    if err:
+        print(err, file=sys.stderr)
+    updated = quota_destination(identifier)
+    actual = updated.get('QuotaGB') if updated else None
+    if type(actual) is not int or actual != gb:
+        reported = f'{actual} GB' if type(actual) is int and actual > 0 else 'unavailable'
+        print(f'Could not verify the requested {gb} GB quota for {label}. '
+              f'Reported quota: {reported}. Check status before retrying.', file=sys.stderr)
+        return 1
+    print(f'{label} quota set to {gb} GB. Takes effect on the next backup to this destination.')
+    return 0
 
 
 def show_destinations(destinations):
@@ -1028,6 +1117,10 @@ def recommendations(home, top=10):
 
 
 class CommandParser(argparse.ArgumentParser):
+    def error(self, message):
+        self.print_help(sys.stderr)
+        self.exit(2, f'\n{self.prog}: error: {message}\n')
+
     def format_help(self):
         # Apply colour after argparse has calculated wrapping and indentation.
         text = super().format_help()
@@ -1048,6 +1141,9 @@ def main():
     parser = CommandParser(description=__doc__, formatter_class=CommandHelp)
     sub = parser.add_subparsers(dest='action', required=True, title='commands', metavar='COMMAND')
     sub.add_parser('status', help='show destinations and backup info')
+    quota = sub.add_parser('quota', help='set a destination quota in GB')
+    quota.add_argument('gb', metavar='GB', type=int, help='positive whole number of gigabytes')
+    quota.add_argument('--destination', metavar='ID', help='destination ID from status (required for multiple destinations)')
     p = sub.add_parser('delete', help='list backup IDs or delete one completed backup')
     p.add_argument('id', nargs='?', metavar='ID', type=str.lower, help='backup ID from status or delete')
     sub.add_parser('backup-now', help='request a backup and monitor progress')
@@ -1073,6 +1169,10 @@ def main():
     args = parser.parse_args(sys.argv[1:] or ['-h'])
     if args.action == 'status':
         return status()
+    if args.action == 'quota':
+        if args.gb < 1:
+            quota.error('GB must be positive')
+        return set_quota(args.gb, args.destination)
     if args.action == 'delete':
         return delete_backup(args.id)
     if args.action == 'backup-now':

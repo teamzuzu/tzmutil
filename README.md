@@ -15,6 +15,18 @@
 ./tzmutil.py monitor     # Watch without starting a backup
 ```
 
+## Destination quota
+
+```sh
+./tzmutil.py quota 500                     # Set the only destination to 500 GB
+./tzmutil.py quota 500 --destination ID    # Use the ID shown by status
+```
+
+Use a positive whole number of GB. With multiple destinations, specify the ID.
+The command asks for confirmation before lowering a quota or when the current
+quota is unknown. It uses sudo when needed and checks the saved quota afterwards.
+The change takes effect on the next backup to that destination. Server storage limits still apply.
+
 ## 📊 Monitor
 
 Updates every **5 seconds**. Shows progress, bytes, files, backup speed and time remaining when available.
@@ -59,6 +71,10 @@ Sizes estimate local disk usage. Folders can overlap, so adding them up won’t 
 ```
 
 Use `--sticky` to follow an item or `--volume` for a mounted disk. Remove rules using the same flag. Changes affect future backups.
+
+After an add or remove, `tzmutil` retries an `[UNKNOWN]` verification after 0.5 seconds and again after another second. Only the check is repeated.
+
+If `tmutil` still returns `[UNKNOWN]`, check that the path exists on this Mac and belongs to the intended account. After a fixed-path change, `tzmutil` also checks for the exact path in preferences. A listed rule alone cannot confirm effective exclusion, so verification still exits with code 1.
 
 ## 🗑️ Delete a backup
 
