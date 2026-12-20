@@ -89,6 +89,15 @@ def report_command(*args):
 
 def manage_exclusion(operation, path, mode):
     target = os.path.abspath(path)
+    if operation == 'add':
+        try:
+            Path(target).stat()
+        except (FileNotFoundError, NotADirectoryError):
+            print(f'Skipped missing local path: {target}', file=sys.stderr)
+            return None
+        except OSError as exc:
+            print(f'Cannot check local path {target}: {exc.strerror}', file=sys.stderr)
+            return 1
     changing = operation != 'check'
     if changing:
         if os.path.ismount(os.path.realpath(target)) != (mode == 'volume'):
@@ -218,9 +227,45 @@ def import_exclusions():
         print(f'Cannot import from {EXCLUSION_FILE}: {exc}', file=sys.stderr)
         return 1
 
-    unique = dict.fromkeys(path for path in paths if path)
-    failed = sum(manage_exclusion('add', path, 'fixed') != 0 for path in unique)
-    print(f'Fixed path exclusions verified: {len(unique) - failed}. Failed or unverified: {failed}.')
+    return change_fixed_paths('add', dict.fromkeys(path for path in paths if path))
+
+
+def remove_all_exclusions():
+    paths = exclusions()
+    if paths is None:
+        return 1
+    if not paths:
+        print('No fixed path exclusions configured.')
+        return 0
+    try:
+        validate_exclusion_paths(paths)
+    except ValueError as exc:
+        print(f'Invalid configured exclusion: {exc}', file=sys.stderr)
+        return 1
+    unique = dict.fromkeys(paths)
+    for path in unique:
+        print(f'  {path}')
+    try:
+        answer = input(f'Remove all {len(unique)} fixed path exclusions? [y/N] ')
+    except (EOFError, KeyboardInterrupt):
+        answer = ''
+    if answer.strip().lower() not in ('y', 'yes'):
+        print('Exclusions unchanged.', file=sys.stderr)
+        return 1
+    return change_fixed_paths('remove', unique)
+
+
+def change_fixed_paths(operation, paths):
+    verified = failed = skipped = 0
+    for path in paths:
+        result = manage_exclusion(operation, path, 'fixed')
+        if result is None:
+            skipped += 1
+        elif result:
+            failed += 1
+        else:
+            verified += 1
+    print(f'Fixed path changes verified: {verified}. Failed or unverified: {failed}. Skipped: {skipped}.')
     return int(bool(failed))
 
 
@@ -1199,6 +1244,7 @@ def main():
     p = sub.add_parser('exclusions', help='list, check, change, export or import exclusions')
     p.add_argument('--scan-home', metavar='PATH', help='also scan PATH recursively for sticky exclusion metadata')
     operations = p.add_subparsers(dest='operation')
+    operations.add_parser('remove-all', help='confirm and remove all configured fixed path exclusions')
     operations.add_parser('export', help='write fixed paths to tzmutil.exclusions')
     operations.add_parser('import', help='add fixed paths from tzmutil.exclusions')
     for operation in ('check', 'add', 'remove'):
@@ -1236,13 +1282,15 @@ def main():
         if args.operation:
             if args.scan_home is not None:
                 parser.error('--scan-home is only available when listing exclusions')
+            if args.operation == 'remove-all':
+                return remove_all_exclusions()
             if args.operation == 'export':
                 return export_exclusions()
             if args.operation == 'import':
                 return import_exclusions()
             if not args.path:
                 parser.error('PATH cannot be empty')
-            return manage_exclusion(args.operation, args.path, args.mode)
+            return manage_exclusion(args.operation, args.path, args.mode) or 0
         return show_exclusions(args.scan_home)
     if args.top < 1:
         parser.error('--top must be positive')

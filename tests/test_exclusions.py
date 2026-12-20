@@ -12,15 +12,24 @@ import tzmutil
 class ExclusionTests(unittest.TestCase):
     path = '/Volumes/Test Disk'
 
-    def invoke(self, args, results, mounted=False, uid=501, interactive=True):
+    def invoke(self, args, results, mounted=False, uid=501, interactive=True, stat_error=None):
         with patch('os.geteuid', return_value=uid), patch('sys.stdin.isatty', return_value=interactive), \
                 patch('sys.argv', ['tzmutil', 'exclusions', *args, self.path]), \
+                patch('tzmutil.Path.stat', side_effect=stat_error), \
                 patch('os.path.ismount', return_value=mounted), \
                 patch('tzmutil.command', side_effect=results) as command, \
                 patch('sys.stdout', new_callable=io.StringIO) as out, \
                 patch('sys.stderr', new_callable=io.StringIO) as err:
             code = tzmutil.main()
         return code, out.getvalue(), err.getvalue(), command.call_args_list
+
+    def test_missing_and_inaccessible_add(self):
+        for error, expected, message in [(FileNotFoundError(), 0, 'Skipped'),
+                                         (PermissionError(13, 'Permission denied'), 1, 'Permission denied')]:
+            code, _, err, calls = self.invoke(['add'], [], stat_error=error)
+            self.assertEqual(code, expected)
+            self.assertIn(message, err)
+            self.assertFalse(calls)
 
     def test_changes_and_verification(self):
         for operation, state in [('add', 'Excluded'), ('remove', 'Included')]:
@@ -194,3 +203,35 @@ class ExclusionTransferTests(unittest.TestCase):
         self.assertIn('verified: 1. Failed or unverified: 1', out)
         self.assertEqual(manage.call_args_list, [
             call('add', '/first', 'fixed'), call('add', '/second path', 'fixed')])
+
+    @patch('tzmutil.command')
+    def test_import_skips_missing_local_path(self, command):
+        present = self.file.parent / 'Build Cache'
+        present.mkdir()
+        self.file.write_text(f'{present}/missing\n{present}\n')
+        command.side_effect = [(0, '', ''), (0, f'[Excluded] {present}', '')]
+        code, out, err = self.invoke('import')
+        self.assertEqual(code, 0, err)
+        self.assertIn('Skipped: 1', out)
+        self.assertIn('verified: 1', out)
+        self.assertEqual(command.call_count, 2)
+
+    @patch('tzmutil.exclusions', return_value=['/missing path', '/other', '/other'])
+    @patch('builtins.input', return_value='y')
+    @patch('tzmutil.manage_exclusion', side_effect=[1, 0])
+    def test_remove_all_continues_after_failure(self, manage, prompt, paths):
+        code, out, _ = self.invoke('remove-all')
+        self.assertEqual(code, 1)
+        prompt.assert_called_once()
+        self.assertIn('verified: 1. Failed or unverified: 1', out)
+        self.assertEqual(manage.call_args_list, [
+            call('remove', '/missing path', 'fixed'), call('remove', '/other', 'fixed')])
+
+    @patch('tzmutil.manage_exclusion')
+    @patch('builtins.input', return_value='')
+    def test_remove_all_no_changes(self, prompt, manage):
+        for paths, expected in [(None, 1), ([], 0), (['/valid'], 1)]:
+            with patch('tzmutil.exclusions', return_value=paths):
+                self.assertEqual(self.invoke('remove-all')[0], expected)
+        prompt.assert_called_once()
+        manage.assert_not_called()

@@ -6,6 +6,18 @@
 
 <p align="center">Control macOS Time Machine from the terminal. Python 3 · No extra packages.</p>
 
+## Install with Homebrew
+
+```sh
+brew tap teamzuzu/tzmutil https://github.com/teamzuzu/tzmutil.git
+brew install teamzuzu/tzmutil/tzmutil
+tzmutil --help
+```
+
+Homebrew installs Python if needed. Use `tzmutil` in place of `./tzmutil.py`
+in the examples below. To upgrade, run `brew update` followed by
+`brew upgrade teamzuzu/tzmutil/tzmutil`.
+
 ## 🚀 Quick start
 
 ```sh
@@ -68,7 +80,12 @@ Sizes estimate local disk usage. Folders can overlap, so adding them up won’t 
 ./tzmutil.py exclusions check "$HOME/Downloads"
 ./tzmutil.py exclusions add "$HOME/Downloads"
 ./tzmutil.py exclusions remove "$HOME/Downloads"
+./tzmutil.py exclusions remove-all            # Review and confirm all fixed paths
 ```
+
+Both `add` and `import` skip paths missing on this Mac. Permission errors count as failures.
+
+`remove-all` lists the configured fixed paths and asks once before removing them, including paths that no longer exist. Sticky, volume and system exclusions remain in place. Run `exclusions export` first if you want a copy of the list.
 
 Use `--sticky` to follow an item or `--volume` for a mounted disk. Remove rules using the same flag. Changes affect future backups.
 
@@ -106,3 +123,9 @@ Check the date and destination. Press **y** to confirm or **Enter** to cancel.
 ## 🔐 Permissions
 
 Some commands need `sudo`, a reachable backup disk or **Full Disk Access** for your terminal. If a scan is incomplete, check permissions before relying on the results.
+
+## Maintaining the Homebrew formula
+
+The formula installs the script from the same tap checkout. When changing
+`tzmutil.py`, bump `version` in `Formula/tzmutil.rb` and update `sha256` with
+the output of `shasum -a 256 tzmutil.py`. Publish both files together.
