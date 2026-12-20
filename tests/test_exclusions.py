@@ -172,12 +172,37 @@ class ExclusionTransferTests(unittest.TestCase):
 
     @patch('tzmutil.manage_exclusion', return_value=0)
     def test_round_trip(self, manage):
+        self.file.touch()
         paths = ['/Users/simonc/.codex', '/Users/simonc/Build Cache', '/tmp/Café ']
         with patch('tzmutil.exclusions', return_value=paths):
             self.assertEqual(self.invoke('export')[0], 0)
         self.assertEqual(self.file.read_text(), '\n'.join(paths) + '\n')
         self.assertEqual(self.invoke('import')[0], 0)
         self.assertEqual(manage.call_args_list, [call('add', p, 'fixed') for p in paths])
+
+    def test_export_creates_only_the_list(self):
+        folder = self.file.parent / 'Missing Folder'
+        item = self.file.parent / 'Missing File.txt'
+        paths = [str(folder), str(item)]
+        with patch('tzmutil.exclusions', return_value=paths):
+            self.assertEqual(self.invoke('export')[0], 0)
+        self.assertEqual(self.file.read_text().splitlines(), paths)
+        self.assertFalse(folder.exists())
+        self.assertFalse(item.exists())
+
+    def test_merge_export(self):
+        self.file.write_text('/older Mac\n\n/shared\n/older Mac')
+        for paths in (['/shared', '/Build Cache', '/Build Cache'], ['/Build Cache'], []):
+            with patch('tzmutil.exclusions', return_value=paths):
+                self.assertEqual(self.invoke('export')[0], 0)
+            self.assertEqual(self.file.read_text(), '/older Mac\n/shared\n/Build Cache\n')
+
+    @patch('tzmutil.exclusions', return_value=['/new'])
+    def test_invalid_existing_export(self, exclusions):
+        for data in (b'/valid\nrelative\n', b'/bad\xff'):
+            self.file.write_bytes(data)
+            self.assertEqual(self.invoke('export')[0], 1)
+            self.assertEqual(self.file.read_bytes(), data)
 
     def test_preserve_export_on_error(self):
         self.file.write_text('/original\n')

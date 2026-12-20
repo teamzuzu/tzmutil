@@ -198,36 +198,48 @@ def validate_exclusion_paths(paths, allow_blank=False):
             raise ValueError(f'line {number} must contain one absolute path: {path!r}')
 
 
+def read_exclusion_file():
+    with EXCLUSION_FILE.open(encoding='utf-8') as stream:
+        paths = [line.rstrip('\n') for line in stream]
+    validate_exclusion_paths(paths, allow_blank=True)
+    return dict.fromkeys(path for path in paths if path)
+
+
 def export_exclusions():
     paths = exclusions()
     if paths is None:
         return 1
     try:
         validate_exclusion_paths(paths)
+        try:
+            merged = read_exclusion_file()
+        except FileNotFoundError:
+            merged = {}
+        previous = len(merged)
+        merged.update(dict.fromkeys(paths))
         # Replace only after a complete write, preserving any previous export on failure.
         with tempfile.TemporaryDirectory(dir=EXCLUSION_FILE.parent) as folder:
             staged = Path(folder) / EXCLUSION_FILE.name
             with staged.open('w', encoding='utf-8') as stream:
-                for path in paths:
+                for path in merged:
                     stream.write(path + '\n')
             staged.replace(EXCLUSION_FILE)
     except (OSError, ValueError) as exc:
         print(f'Cannot export to {EXCLUSION_FILE}: {exc}', file=sys.stderr)
         return 1
-    print(f'Exported {len(paths)} fixed path exclusions to {EXCLUSION_FILE}.')
+    print(f'Added {len(merged) - previous} new paths to {EXCLUSION_FILE}. '
+          f'Total fixed path exclusions: {len(merged)}.')
     return 0
 
 
 def import_exclusions():
     try:
-        with EXCLUSION_FILE.open(encoding='utf-8') as stream:
-            paths = [line.rstrip('\n') for line in stream]
-        validate_exclusion_paths(paths, allow_blank=True)
+        paths = read_exclusion_file()
     except (OSError, ValueError) as exc:
         print(f'Cannot import from {EXCLUSION_FILE}: {exc}', file=sys.stderr)
         return 1
 
-    return change_fixed_paths('add', dict.fromkeys(path for path in paths if path))
+    return change_fixed_paths('add', paths)
 
 
 def remove_all_exclusions():
@@ -1245,7 +1257,7 @@ def main():
     p.add_argument('--scan-home', metavar='PATH', help='also scan PATH recursively for sticky exclusion metadata')
     operations = p.add_subparsers(dest='operation')
     operations.add_parser('remove-all', help='confirm and remove all configured fixed path exclusions')
-    operations.add_parser('export', help='write fixed paths to tzmutil.exclusions')
+    operations.add_parser('export', help='create or merge fixed paths into tzmutil.exclusions')
     operations.add_parser('import', help='add fixed paths from tzmutil.exclusions')
     for operation in ('check', 'add', 'remove'):
         action = operations.add_parser(operation, help=f'{operation} an exclusion')

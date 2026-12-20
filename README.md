@@ -107,11 +107,16 @@ If `tmutil` still returns `[UNKNOWN]`, check that the path exists on this Mac an
 ./tzmutil.py exclusions import
 ```
 
-Export replaces `tzmutil.exclusions` in the current directory with one absolute path
-per line (UTF-8, no quotes). It includes the fixed paths listed by `exclusions`.
+Export creates `tzmutil.exclusions` in the current directory if missing. Otherwise,
+it keeps existing paths in order and appends each new fixed path once. Export
+records paths even if they no longer exist. It never creates the listed files
+or directories.
+It drops blank lines and exact duplicates. Use one absolute path per line
+(UTF-8, no quotes). Invalid entries stop the export and leave the file unchanged.
+
 Sticky and volume rules are outside this list. Edit home directory names if needed.
 
-Import adds each distinct path once and leaves existing rules in place. Blank lines
+Import reports an error if the list is missing. It adds each distinct path once and leaves existing rules in place. Blank lines
 are ignored. Invalid paths stop the import before any changes. If an individual
 add or verification fails, import continues and exits with code 1 after the summary.
 
