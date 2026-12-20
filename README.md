@@ -126,11 +126,11 @@ Some commands need `sudo`, a reachable backup disk or **Full Disk Access** for y
 
 ## Maintaining the Homebrew formula
 
-To force a Homebrew upgrade, open **Actions → Bump Homebrew version → Run
-workflow** in GitHub and select the default branch. The workflow runs only
-on manual dispatch. It increments the patch version in `Formula/tzmutil.rb`
-even if `tzmutil.py` is unchanged, recalculates the script’s SHA-256 checksum,
-and commits both fields directly to the default branch.
+Open **Actions → Bump Homebrew version → Run workflow** in GitHub and select
+the default branch. This manual workflow fails without making changes if the
+SHA-256 checksum of `tzmutil.py` matches the one in `Formula/tzmutil.rb`.
+Otherwise, it increments the patch version and commits the new version and
+checksum directly to the default branch.
 
 After the workflow succeeds, run `brew update` followed by
 `brew upgrade teamzuzu/tzmutil/tzmutil`.

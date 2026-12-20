@@ -20,12 +20,15 @@ jobs:
           path = "Formula/tzmutil.rb"
           formula = File.read(path)
           version = /^  version "(\d+\.\d+)\.(\d+)"$/
-          checksum = /^  sha256 "[a-f0-9]{64}"$/
+          checksum = /^  sha256 "([a-f0-9]{64})"$/
           abort "Expected one major.minor.patch version" unless formula.scan(version).size == 1
           abort "Expected one SHA-256 checksum" unless formula.scan(checksum).size == 1
 
+          digest = Digest::SHA256.file("tzmutil.py").hexdigest
+          abort "::error::tzmutil.py SHA-256 is unchanged. Version bump cancelled." if formula[checksum, 1] == digest
+
           formula.sub!(version) { %Q(  version "#{$1}.#{$2.to_i + 1}") }
-          formula.sub!(checksum) { %Q(  sha256 "#{Digest::SHA256.file("tzmutil.py").hexdigest}") }
+          formula.sub!(checksum) { %Q(  sha256 "#{digest}") }
           File.write(path, formula)
           RUBY
           ruby -c Formula/tzmutil.rb
