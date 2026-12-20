@@ -126,6 +126,11 @@ Some commands need `sudo`, a reachable backup disk or **Full Disk Access** for y
 
 ## Maintaining the Homebrew formula
 
-The formula installs the script from the same tap checkout. When changing
-`tzmutil.py`, bump `version` in `Formula/tzmutil.rb` and update `sha256` with
-the output of `shasum -a 256 tzmutil.py`. Publish both files together.
+To force a Homebrew upgrade, open **Actions → Bump Homebrew version → Run
+workflow** in GitHub and select the default branch. The workflow runs only
+on manual dispatch. It increments the patch version in `Formula/tzmutil.rb`
+even if `tzmutil.py` is unchanged, recalculates the script’s SHA-256 checksum,
+and commits both fields directly to the default branch.
+
+After the workflow succeeds, run `brew update` followed by
+`brew upgrade teamzuzu/tzmutil/tzmutil`.

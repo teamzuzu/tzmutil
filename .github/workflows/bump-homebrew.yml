@@ -1,0 +1,38 @@
+name: Bump Homebrew version
+
+on: workflow_dispatch
+
+permissions:
+  contents: write
+
+jobs:
+  bump:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Bump patch version and refresh checksum
+        run: |
+          ruby <<'RUBY'
+          require "digest"
+
+          path = "Formula/tzmutil.rb"
+          formula = File.read(path)
+          version = /^  version "(\d+\.\d+)\.(\d+)"$/
+          checksum = /^  sha256 "[a-f0-9]{64}"$/
+          abort "Expected one major.minor.patch version" unless formula.scan(version).size == 1
+          abort "Expected one SHA-256 checksum" unless formula.scan(checksum).size == 1
+
+          formula.sub!(version) { %Q(  version "#{$1}.#{$2.to_i + 1}") }
+          formula.sub!(checksum) { %Q(  sha256 "#{Digest::SHA256.file("tzmutil.py").hexdigest}") }
+          File.write(path, formula)
+          RUBY
+          ruby -c Formula/tzmutil.rb
+
+      - name: Publish formula
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Bump Homebrew patch version" -- Formula/tzmutil.rb
+          git push origin "HEAD:$GITHUB_REF"
