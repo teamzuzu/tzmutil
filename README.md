@@ -6,6 +6,12 @@
 
 <p align="center">Control macOS Time Machine from the terminal. Python 3 · No extra packages.</p>
 
+## Current limitations
+
+- You must add your backup destination manually in macOS Time Machine settings.
+- Multiple destinations are untested and very likely unsupported.
+- The built-in `tzmutil` scheduler is completely untested.
+
 ## Install with Homebrew
 
 ```sh
@@ -34,7 +40,7 @@ in the examples below. To upgrade, run `brew update` followed by
 ./tzmutil.py quota 500 --destination ID    # Use the ID shown by status
 ```
 
-Use a positive whole number of GB. With multiple destinations, specify the ID.
+Use a positive whole number of GB. The optional `--destination` flag selects a destination by ID.
 The command asks for confirmation before lowering a quota or when the current
 quota is unknown. It uses sudo when needed and checks the saved quota afterwards.
 The change takes effect on the next backup to that destination. Server storage limits still apply.
