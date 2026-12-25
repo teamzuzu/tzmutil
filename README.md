@@ -6,7 +6,7 @@
 
 <p align="center">tzmutil is a utility wrapper around the native tmutil. 
   
-quickly check status, add / import exclusions, run backups etc.
+<p align="center"> quickly check status, add / import exclusions, run backups etc.
 
 </p>
 
