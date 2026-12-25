@@ -4,8 +4,10 @@
 
 <h1 align="center">tzmutil</h1>
 
-<p align="center">Control macOS timemachine from the terminal - quickly check status, add / import exclusions, run backups etc.
-Also checks your home dir for big files
+<p align="center">tzmutil is a utility wrapper around the native tmutil. 
+  
+quickly check status, add / import exclusions, run backups etc.
+
 </p>
 
 ## Current limitations
@@ -21,9 +23,7 @@ brew tap teamzuzu/tzmutil https://github.com/teamzuzu/tzmutil.git
 brew install teamzuzu/tzmutil/tzmutil
 tzmutil --help
 ```
-
-Homebrew installs Python if needed. Use `tzmutil` in place of `./tzmutil.py`
-in the examples below. To upgrade, run `brew update` followed by
+ To upgrade, run `brew update` followed by
 `brew upgrade teamzuzu/tzmutil/tzmutil`.
 
 ## 🚀 Quick start
@@ -51,16 +51,6 @@ The change takes effect on the next backup to that destination. Server storage l
 
 Updates every **5 seconds**. Shows progress, bytes, files, backup speed and time remaining when available.
 
-```text
-                      b start
-                    ┌──────────▶ backing up
-                    │                │
-backup-now ──▶ monitor ◀─────────────┘
-                    │       k cancel
-                    └── x exit (backup continues)
-```
-
-Keys work immediately, without Enter.
 
 ## 🕑 Schedule
 
@@ -136,14 +126,6 @@ Check the date and destination. Press **y** to confirm or **Enter** to cancel.
 ## 🔐 Permissions
 
 Some commands need `sudo`, a reachable backup disk or **Full Disk Access** for your terminal. If a scan is incomplete, check permissions before relying on the results.
-
-## Maintaining the Homebrew formula
-
-Open **Actions → Bump Homebrew version → Run workflow** in GitHub and select
-the default branch. This manual workflow fails without making changes if the
-SHA-256 checksum of `tzmutil.py` matches the one in `Formula/tzmutil.rb`.
-Otherwise, it increments the patch version and commits the new version and
-checksum directly to the default branch.
 
 After the workflow succeeds, run `brew update` followed by
 `brew upgrade teamzuzu/tzmutil/tzmutil`.
