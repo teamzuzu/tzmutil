@@ -4,7 +4,9 @@
 
 <h1 align="center">tzmutil</h1>
 
-<p align="center">Control macOS Time Machine from the terminal. Python 3 · No extra packages.</p>
+<p align="center">Control macOS timemachine from the terminal - quickly check status, add / import exclusions, run backups etc.
+Also checks your home dir for big files
+</p>
 
 ## Current limitations
 
